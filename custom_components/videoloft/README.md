@@ -19,13 +19,6 @@
 - **⚡ Custom sidebar panel** with tabbed interface
 - **🔧 UI-based setup** - no YAML configuration required
 
-## Screenshots
-
-<p align="left">
-  <img src="https://github.com/user-attachments/assets/f22512e9-c72b-448c-b6ed-1a6a5aa89182" alt="Live Streams" width="250">
-  <img src="https://github.com/user-attachments/assets/ddbc0544-a423-45da-89d2-8ae2f6bf7cb9" alt="Home Assistant Notification with Snapshot" width="250">
-</p>
-
 ## Installation
 
 ### One-Click Install (Recommended)
