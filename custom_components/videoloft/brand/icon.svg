@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" role="img" aria-label="Videoloft">
+  <g transform="scale(4)">
+  <rect width="64" height="64" rx="15" fill="#171729"/>
+  <g transform="translate(10.5 -0.5) scale(.90)">
+    <path fill="#fff" d="m18.679 17.82 8.47 21.88 8.54-21.88h11.58l-15.78 34.83h-8.83l-15.56-34.83z"/>
+    <circle cx="6.4387" cy="46.465" r="6.185" fill="#ed2144"/>
+  </g>
+  </g>
+</svg>

@@ -1,89 +1,88 @@
-"""Device information helpers for VideLoft integration."""
+"""Device information helpers for the Videoloft integration."""
 
-from typing import Dict, Any, Set, Tuple, Optional
-from homeassistant.helpers.entity import DeviceInfo
-from homeassistant.helpers.device_registry import CONNECTION_NETWORK_MAC
+from __future__ import annotations
+
+from typing import Any
+
+from homeassistant.helpers.device_registry import CONNECTION_NETWORK_MAC, DeviceInfo
 
 from .const import DOMAIN
 
-# ----------------------------------------------------------
-# DEVICE INFO CREATION
-# ----------------------------------------------------------
+_AREA_KEYWORDS: dict[str, str] = {
+    "inside": "Inside",
+    "indoor": "Inside",
+    "outside": "Outside",
+    "outdoor": "Outside",
+    "front": "Front",
+    "back": "Back",
+    "garden": "Garden",
+    "driveway": "Driveway",
+    "garage": "Garage",
+    "kitchen": "Kitchen",
+    "living": "Living Room",
+    "bedroom": "Bedroom",
+    "office": "Office",
+    "hallway": "Hallway",
+    "hall": "Hallway",
+    "entrance": "Entrance",
+}
 
 
-def create_device_info(uidd: str, device_data: Dict[str, Any]) -> DeviceInfo:
-    """Create device info for VideLoft camera."""
-    name = device_data.get("name", device_data.get("phonename", f"Camera {uidd}"))
-    
-    # Create connections set
-    connections: Set[Tuple[str, str]] = set()
+def create_device_info(uidd: str, device_data: dict[str, Any]) -> DeviceInfo:
+    """Create device info for a Videoloft camera."""
+    name = (
+        device_data.get("name")
+        or device_data.get("phonename")
+        or f"Camera {uidd}"
+    )
+
+    connections: set[tuple[str, str]] = set()
     if mac_address := device_data.get("macAddress"):
-        connections.add((CONNECTION_NETWORK_MAC, mac_address))
-    
-    # Create configuration URL 
-    config_url = None
+        connections.add((CONNECTION_NETWORK_MAC, str(mac_address)))
+
+    configuration_url = None
     if logger := device_data.get("logger"):
-        config_url = f"https://{logger}"
-    
-    # Get model information
-    model = device_data.get("model", "Unknown Model")
-    
+        configuration_url = f"https://{logger}"
+
+    serial_number = (
+        device_data.get("cameraId")
+        or device_data.get("macAddress")
+        or uidd
+    )
+
     return DeviceInfo(
         identifiers={(DOMAIN, uidd)},
         name=name,
-        manufacturer="VideLoft",
-        model=model,
+        manufacturer="Videoloft",
+        model=device_data.get("model", "Unknown Model"),
         sw_version=device_data.get("cloudAdapterVersion"),
-        hw_version=device_data.get("recordingResolution"),  # Use resolution as hw version
-        serial_number=device_data.get("cameraId", device_data.get("macAddress", uidd)),
-        configuration_url=config_url,
+        hw_version=device_data.get("recordingResolution"),
+        serial_number=serial_number,
+        configuration_url=configuration_url,
         connections=connections,
         suggested_area=_suggest_area_from_tags(device_data.get("tags", [])),
     )
 
-# ----------------------------------------------------------
-# DEVICE CAPABILITY UTILITIES
-# ----------------------------------------------------------
 
-
-def _suggest_area_from_tags(tags: list) -> Optional[str]:
+def _suggest_area_from_tags(tags: Any) -> str | None:
     """Suggest an area based on camera tags."""
-    if not tags:
+    if not isinstance(tags, list) or not tags:
         return None
-    
-    # Common area mappings
-    area_keywords = {
-        "inside": "Inside",
-        "indoor": "Inside", 
-        "outside": "Outside",
-        "outdoor": "Outside",
-        "front": "Front",
-        "back": "Back",
-        "garden": "Garden",
-        "driveway": "Driveway",
-        "garage": "Garage",
-        "kitchen": "Kitchen",
-        "living": "Living Room",
-        "bedroom": "Bedroom",
-        "office": "Office",
-        "hallway": "Hallway",
-        "hall": "Hallway",
-        "entrance": "Entrance",
-    }
-    
-    # Look for area keywords in tags
+
     for tag in tags:
+        if not isinstance(tag, str):
+            continue
         tag_lower = tag.lower()
-        for keyword, area in area_keywords.items():
+        for keyword, area in _AREA_KEYWORDS.items():
             if keyword in tag_lower:
                 return area
-    
-    # Return first tag if no specific area found
-    return tags[0] if tags else None
+
+    first_tag = tags[0]
+    return first_tag if isinstance(first_tag, str) else None
 
 
-def get_camera_capabilities(device_data: Dict[str, Any]) -> Dict[str, bool]:
-    """Extract camera capabilities from device data."""
+def get_camera_capabilities(device_data: dict[str, Any]) -> dict[str, bool]:
+    """Extract camera capabilities from raw camera data."""
     return {
         "ptz": bool(device_data.get("ptzEnabled", 0)),
         "talkback": bool(device_data.get("talkbackEnabled", 0)),
@@ -94,13 +93,9 @@ def get_camera_capabilities(device_data: Dict[str, Any]) -> Dict[str, bool]:
         "mainstream_live": bool(device_data.get("mainstreamLive", 0)),
     }
 
-# ----------------------------------------------------------
-# TECHNICAL SPECIFICATIONS
-# ----------------------------------------------------------
 
-
-def get_technical_specs(device_data: Dict[str, Any]) -> Dict[str, Any]:
-    """Extract technical specifications from device data."""
+def get_technical_specs(device_data: dict[str, Any]) -> dict[str, Any]:
+    """Extract technical specifications from raw camera data."""
     return {
         "recording_resolution": device_data.get("recordingResolution", "Unknown"),
         "video_codec": device_data.get("videoCodec", "Unknown"),
@@ -111,8 +106,8 @@ def get_technical_specs(device_data: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-def get_network_info(device_data: Dict[str, Any]) -> Dict[str, Any]:
-    """Extract network information from device data."""
+def get_network_info(device_data: dict[str, Any]) -> dict[str, Any]:
+    """Extract network information from raw camera data."""
     return {
         "logger_server": device_data.get("logger", ""),
         "wowza_server": device_data.get("wowza", ""),

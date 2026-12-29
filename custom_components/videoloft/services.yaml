@@ -1,0 +1,55 @@
+refresh:
+  name: Refresh cameras
+  description: Refresh the Videoloft camera list from the cloud API.
+  fields:
+    entry_id:
+      name: Config entry ID
+      description: Optional Videoloft config entry (defaults to the first loaded account).
+      selector:
+        text:
+download_event:
+  name: Download event clip
+  description: Download a recorded Videoloft event clip (MP4) into the Home Assistant media folder.
+  fields:
+    entry_id:
+      name: Config entry ID
+      description: Optional Videoloft config entry (defaults to the first loaded account).
+      selector:
+        text:
+    camera_uidd:
+      name: Camera
+      description: Camera UIDD (for example 1234567.8).
+      required: true
+      selector:
+        text:
+    event_id:
+      name: Event ID
+      description: Videoloft event ID (the alert value).
+      required: true
+      selector:
+        text:
+    filename:
+      name: Filename
+      description: Optional filename inside /media/videoloft/clips/.
+      selector:
+        text:
+snapshot:
+  name: Save camera snapshot
+  description: Save the latest camera thumbnail into the Home Assistant media folder without starting live video.
+  fields:
+    entry_id:
+      name: Config entry ID
+      description: Optional Videoloft config entry (defaults to the first loaded account).
+      selector:
+        text:
+    camera_uidd:
+      name: Camera
+      description: Camera UIDD (for example 1234567.8).
+      required: true
+      selector:
+        text:
+    filename:
+      name: Filename
+      description: Optional filename inside /media/videoloft/snapshots/.
+      selector:
+        text:

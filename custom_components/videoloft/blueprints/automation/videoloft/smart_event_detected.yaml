@@ -1,0 +1,52 @@
+blueprint:
+  name: Videoloft smart event detected
+  description: Run actions when Home Assistant receives a new Videoloft cloud event (motion, person, vehicle, animal, LPR, package or unknown).
+  domain: automation
+  input:
+    event_types:
+      name: Event types
+      description: Event types to react to. Leave all selected to react to any event.
+      default:
+        - motion
+        - person
+        - vehicle
+        - animal
+        - lpr
+        - package
+        - unknown
+      selector:
+        select:
+          multiple: true
+          options:
+            - motion
+            - person
+            - vehicle
+            - animal
+            - lpr
+            - package
+            - unknown
+    camera_uidd_filter:
+      name: Camera UIDD filter (optional)
+      description: Only react when the event camera matches this UIDD.
+      default: ""
+      selector:
+        text:
+    actions:
+      name: Actions
+      selector:
+        action: {}
+variables:
+  event_types: !input event_types
+  camera_uidd_filter: !input camera_uidd_filter
+trigger:
+  - platform: event
+    event_type: videoloft_event
+condition:
+  - condition: template
+    value_template: >-
+      {{ ((trigger.event.data.event_types | default([trigger.event.data.event_type]))
+          | select("in", event_types) | list | length > 0)
+         and (camera_uidd_filter == '' or trigger.event.data.camera_uidd == camera_uidd_filter) }}
+action: !input actions
+mode: queued
+max: 20

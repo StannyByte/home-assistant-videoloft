@@ -1,0 +1,40 @@
+blueprint:
+  name: Videoloft camera offline alert
+  description: Notify when a Videoloft camera connectivity sensor goes offline.
+  domain: automation
+  input:
+    connectivity_sensor:
+      name: Camera connectivity sensor
+      selector:
+        entity:
+          filter:
+            integration: videoloft
+            domain: binary_sensor
+            device_class: connectivity
+    notify_service:
+      name: Notification action
+      description: Action to run when the camera goes offline (for example notify.mobile_app_phone).
+      default: []
+      selector:
+        action: {}
+variables:
+  notify_service: !input notify_service
+trigger:
+  - platform: state
+    entity_id: !input connectivity_sensor
+    to: "off"
+    for:
+      minutes: 2
+condition: []
+action:
+  - choose:
+      - conditions:
+          - condition: template
+            value_template: "{{ (notify_service | default([])) | length > 0 }}"
+        sequence: !input notify_service
+  - action: persistent_notification.create
+    data:
+      title: Videoloft camera offline
+      message: "{{ state_attr(trigger.entity_id, 'friendly_name') or trigger.entity_id }} has been offline for 2 minutes."
+      notification_id: videoloft_offline_{{ trigger.entity_id | slugify }}
+mode: single

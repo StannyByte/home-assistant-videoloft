@@ -1,0 +1,65 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Connect to Videoloft",
+        "description": "Sign in with your Videoloft account credentials so Home Assistant can access your cameras, events and LPR triggers.",
+        "data": {
+          "email": "Email address",
+          "password": "Password"
+        }
+      },
+      "reauth_confirm": {
+        "title": "Reconnect Videoloft",
+        "description": "Your saved Videoloft credentials are no longer valid. Enter the account email and password to reconnect.",
+        "data": {
+          "email": "Email address",
+          "password": "Password"
+        }
+      }
+    },
+    "error": {
+      "invalid_auth": "Incorrect email address or password.",
+      "cannot_connect": "Unable to connect to Videoloft. Check your internet connection and try again.",
+      "unknown": "An unexpected error occurred while contacting Videoloft.",
+      "already_configured": "This Videoloft account is already configured."
+    },
+    "abort": {
+      "already_configured": "This Videoloft account is already configured.",
+      "already_in_progress": "A Videoloft setup is already in progress.",
+      "reauth_successful": "Videoloft credentials updated."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Videoloft options",
+        "description": "Manage options for this Videoloft account. LPR triggers are stored per account and preserved across reloads.",
+        "data": {
+          "lpr_triggers": "LPR triggers",
+          "idle_timeout": "Live idle timeout (seconds)",
+          "protocol": "Preferred live protocol",
+          "event_poll_interval": "Event poll interval (seconds)"
+        },
+        "data_description": {
+          "lpr_triggers": "List of number plate recognition triggers for this account. Keep existing entries to preserve your automations.",
+          "idle_timeout": "Seconds to keep an on-demand live session after the last viewer leaves (5–300).",
+          "protocol": "Try WebRTC first or go straight to HLS fallback.",
+          "event_poll_interval": "Seconds between cloud event polls for Home Assistant triggers (30–600)."
+        }
+      }
+    },
+    "error": {
+      "unknown": "Unable to save the Videoloft options. Check the Home Assistant logs and try again."
+    },
+    "abort": {
+      "already_configured": "This Videoloft account is already configured."
+    }
+  },
+  "issues": {
+    "auth_failed": {
+      "title": "Videoloft authentication failed",
+      "description": "Home Assistant could not sign in to Videoloft with the saved credentials. Reconfigure or reauthenticate the integration."
+    }
+  }
+}

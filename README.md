@@ -1,92 +1,61 @@
 # Videoloft for Home Assistant
 
+Your Videoloft cameras, recordings and smart detections in one native Home Assistant panel.
+
+[![Install with HACS](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=StannyByte&repository=home-assistant-videoloft&category=integration)
+
+![Live camera wall](docs/screenshots/desktop-live.webp)
+
+**Live · Events · Timeline · Dashboard · Settings**
+
 <p align="center">
-  <a href="https://my.home-assistant.io/redirect/hacs_repository/?owner=StannyByte&repository=HomeAssistant-Videoloft&category=integration">
-    <img src="https://img.shields.io/badge/HACS-Install-41BDF5.svg?style=for-the-badge" alt="Install via HACS">
-  </a>
-  <a href="https://github.com/StannyByte/HomeAssistant-Videoloft/releases">
-    <img src="https://img.shields.io/github/v/release/StannyByte/HomeAssistant-Videoloft?style=for-the-badge" alt="Latest release">
-  </a>
-  <a href="LICENSE">
-    <img src="https://img.shields.io/badge/License-MIT-yellow.svg?style=for-the-badge" alt="MIT License">
-  </a>
+  <img src="docs/screenshots/mobile-live.webp" alt="Mobile live view" width="260">
+  &nbsp;
+  <img src="docs/screenshots/mobile-event.webp" alt="Mobile event playback" width="260">
 </p>
 
-A custom **Videoloft integration for Home Assistant**.
+<details>
+<summary>More screenshots</summary>
 
-This integration lets you bring **Videoloft cameras into Home Assistant** for **live streaming**, **LPR-based automations**, and **AI event search**.
+![Events gallery](docs/screenshots/desktop-events.webp)
 
-## What it does
+![Timeline](docs/screenshots/desktop-timeline.webp)
 
-- View Videoloft camera streams inside Home Assistant
-- Use Videoloft LPR events in Home Assistant automations
-- Search Videoloft events using natural language with Google Gemini
-- Access everything through a dedicated Home Assistant sidebar panel
-- Set it up through the UI with no YAML required
+![Dashboard](docs/screenshots/desktop-dashboard.webp)
+
+[Camera inventory](docs/screenshots/desktop-cameras.webp) · [Mobile events](docs/screenshots/mobile-events.webp) · [Mobile dashboard](docs/screenshots/mobile-dashboard.webp)
+
+</details>
+
+*Screenshots use generated CCTV imagery and example data.*
+
+## Install
+
+Requires Home Assistant **2026.2.0+** and a Videoloft account.
+
+1. Open the HACS install button above, or add [this repository](https://github.com/StannyByte/home-assistant-videoloft) as a custom integration in HACS.
+2. Install **Videoloft** and restart Home Assistant.
+3. Go to **Settings → Devices & services → Add integration**.
+4. Search for **Videoloft**, sign in and open the sidebar panel.
+
+No YAML required. For a manual installation, copy `custom_components/videoloft` from the [latest release](https://github.com/StannyByte/home-assistant-videoloft/releases) into your Home Assistant configuration's `custom_components` directory and restart.
 
 ## Features
 
-### Live camera streaming
-Watch your Videoloft cameras directly inside Home Assistant using the built-in panel.
+- On-demand live streams with WebRTC and HLS fallback.
+- Cloud event playback, filtering, clip downloads and an event timeline.
+- Camera health and supported Smart Motion, people counting and LPR data.
+- Native camera entities, read-only sensors and detection events for Home Assistant automations.
+- Responsive desktop and mobile layouts, with adjustable themes.
 
-### LPR automations
-Expose license plate recognition events so you can trigger Home Assistant automations from matched vehicles.
+Features depend on your Videoloft account and camera capabilities. The timeline shows available cloud event clips; event automations are polled rather than instant.
 
-### AI event search
-Search recorded events using natural language via Google Gemini.
+## Automations
 
-### UI setup
-Configure the integration through Home Assistant’s standard integration flow.
+Use the `videoloft_event` event and its detection types, or the included [automation blueprints](custom_components/videoloft/blueprints/automation/videoloft/) for smart events and LPR matches.
 
-## Requirements
+## Support
 
-- Home Assistant
-- A Videoloft account with at least one camera
-- A Videoloft LPR subscription for license plate recognition features
-- A Google Gemini API key for AI search
+[Report an issue](https://github.com/StannyByte/home-assistant-videoloft/issues) · [Release notes](https://github.com/StannyByte/home-assistant-videoloft/releases)
 
-## Installation
-
-### HACS (recommended)
-
-[![Install via HACS](https://img.shields.io/badge/HACS-Install-41BDF5.svg?style=for-the-badge)](https://my.home-assistant.io/redirect/hacs_repository/?owner=StannyByte&repository=HomeAssistant-Videoloft&category=integration)
-
-Or install manually through HACS:
-
-1. Open **HACS**
-2. Go to **Integrations**
-3. Open the menu in the top right and select **Custom repositories**
-4. Add this repository URL:
-
-   `https://github.com/StannyByte/HomeAssistant-Videoloft`
-
-5. Set the category to **Integration**
-6. Install **Videoloft**
-7. Restart Home Assistant
-
-### Manual install
-
-1. Download the [latest release](https://github.com/StannyByte/HomeAssistant-Videoloft/releases)
-2. Copy the `custom_components/videoloft` folder into your Home Assistant `custom_components` directory
-3. Restart Home Assistant
-
-## Setup
-
-1. In Home Assistant, go to **Settings > Devices & Services**
-2. Click **Add Integration**
-3. Search for **Videoloft**
-4. Enter your Videoloft credentials
-5. Once configured, open the **Videoloft Cams** panel from the sidebar
-
-## Usage
-
-### Live view
-Open the sidebar panel to view available Videoloft cameras.
-
-### LPR automations
-Use the LPR sensor entity in your automations.
-
-Example entity:
-
-```yaml
-sensor.videoloft_lpr_matched_event
+Independent community integration maintained by [StannyByte](https://github.com/StannyByte). [MIT licence](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES.md).

@@ -1,0 +1,45 @@
+blueprint:
+  name: Videoloft LPR plate detected
+  description: Notify when a Videoloft LPR trigger matches a vehicle plate.
+  domain: automation
+  input:
+    lpr_sensor:
+      name: Videoloft LPR sensor
+      selector:
+        entity:
+          filter:
+            integration: videoloft
+            domain: sensor
+    notify_service:
+      name: Notification action
+      description: Action to run when a plate is matched (for example notify.mobile_app_phone).
+      default: []
+      selector:
+        action: {}
+variables:
+  notify_service: !input notify_service
+trigger:
+  - platform: state
+    entity_id: !input lpr_sensor
+    not_from:
+      - unknown
+      - unavailable
+condition:
+  - condition: template
+    value_template: "{{ state_attr(trigger.entity_id, 'license_plate') not in (none, '') }}"
+action:
+  - choose:
+      - conditions:
+          - condition: template
+            value_template: "{{ (notify_service | default([])) | length > 0 }}"
+        sequence: !input notify_service
+  - action: persistent_notification.create
+    data:
+      title: Videoloft LPR match
+      message: >-
+        {{ state_attr(trigger.entity_id, 'license_plate') or 'Vehicle' }} detected
+        {% if state_attr(trigger.entity_id, 'camera_name') %}at {{ state_attr(trigger.entity_id, 'camera_name') }}{% endif %}
+        {% if state_attr(trigger.entity_id, 'recording_url') %}: {{ state_attr(trigger.entity_id, 'recording_url') }}{% endif %}
+      notification_id: videoloft_lpr_{{ trigger.to_state.last_changed.timestamp() | int }}
+mode: queued
+max: 10

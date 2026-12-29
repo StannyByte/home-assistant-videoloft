@@ -1,177 +1,270 @@
-# config_flow.py
+"""Config flow for the Videoloft integration."""
 
-"""Config flow for Videoloft integration."""
 from __future__ import annotations
 
 import logging
-import voluptuous as vol
-from aiohttp import ClientError
-from homeassistant import config_entries
-from homeassistant.core import callback
-from homeassistant.data_entry_flow import FlowResult
-from homeassistant.helpers import storage
-from homeassistant.const import CONF_EMAIL, CONF_PASSWORD
-from homeassistant.helpers import config_validation as cv
+from typing import Any
 
+import voluptuous as vol
+
+from homeassistant.config_entries import (
+    ConfigEntry,
+    ConfigFlow,
+    ConfigFlowResult,
+    OptionsFlow,
+)
+from homeassistant.const import CONF_EMAIL, CONF_PASSWORD
+from homeassistant.core import callback
+
+from .api import VideoloftAPI, VideoloftApiAuthError, VideoloftApiClientError
 from .const import (
     DOMAIN,
-    LPR_STORAGE_VERSION,
-    LPR_STORAGE_KEY,
+    EVENT_POLL_INTERVAL,
+    LIVE_IDLE_TIMEOUT,
     LPR_TRIGGER_STORAGE_KEY,
 )
-from .helpers.api import VideoloftAPI, VideoloftApiClientError, VideoloftApiAuthError
+from .runtime import get_runtime
 
 _LOGGER = logging.getLogger(__name__)
 
-# ----------------------------------------------------------
-# CONFIG FLOW CLASS
-# ----------------------------------------------------------
+_USER_SCHEMA = vol.Schema(
+    {
+        vol.Required(CONF_EMAIL): str,
+        vol.Required(CONF_PASSWORD): str,
+    }
+)
 
 
-class VideoloftConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
-    """Handle a config flow for Videoloft."""
+class VideoloftConfigFlow(ConfigFlow, domain=DOMAIN):
+    """Handle the Videoloft account config flow."""
 
     VERSION = 1
 
-    def __init__(self) -> None:
-        """Initialize the config flow."""
-        self.api = None
+    @staticmethod
+    @callback
+    def async_get_options_flow(config_entry: ConfigEntry) -> OptionsFlow:
+        """Return the options flow handler."""
+        return VideoloftOptionsFlow()
 
-    async def async_step_user(self, user_input=None) -> FlowResult:
-        """Handle the initial step."""
-        errors = {}
+    async def async_step_user(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Handle the initial user step."""
+        errors: dict[str, str] = {}
 
         if user_input is not None:
-            # Check if already configured
-            await self.async_set_unique_id(user_input[CONF_EMAIL])
+            email = str(user_input[CONF_EMAIL]).strip()
+            password = str(user_input[CONF_PASSWORD])
+
+            await self.async_set_unique_id(email)
             self._abort_if_unique_id_configured()
 
-            self.api = VideoloftAPI(
-                user_input[CONF_EMAIL], user_input[CONF_PASSWORD], self.hass
-            )
+            api: VideoloftAPI | None = None
             try:
-                await self.api.authenticate()
-            except VideoloftApiAuthError as e:
-                _LOGGER.error(f"Authentication failed: {e}")
+                api = VideoloftAPI(email, password, self.hass)
+                await api.authenticate()
+            except VideoloftApiAuthError:
                 errors["base"] = "invalid_auth"
-            except (VideoloftApiClientError, ClientError) as e:
-                _LOGGER.error(f"Cannot connect: {e}")
+            except VideoloftApiClientError:
                 errors["base"] = "cannot_connect"
-            except Exception as e:
-                _LOGGER.error(f"An unexpected error occurred: {e}")
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.error(
+                    "Unexpected error during Videoloft authentication (%s)",
+                    type(err).__name__,
+                )
                 errors["base"] = "unknown"
             finally:
-                if self.api:
-                    await self.api.close() # Ensure session is closed even on error
-            
-            if not errors:
-                # Initialize LPR triggers storage
-                try:
-                    store = storage.Store(
-                        self.hass,
-                        LPR_STORAGE_VERSION,
-                        f"{DOMAIN}_lpr_triggers_{user_input[CONF_EMAIL]}"
-                    )
-                    await store.async_save([])  # Initialize with empty list
-                except Exception as e:
-                    _LOGGER.error(f"Failed to initialize LPR triggers storage: {e}")
+                if api is not None:
+                    try:
+                        await api.close()
+                    except Exception as err:  # noqa: BLE001
+                        _LOGGER.debug(
+                            "Error closing Videoloft API session (%s)",
+                            type(err).__name__,
+                        )
 
+            if not errors:
                 return self.async_create_entry(
-                    title=user_input[CONF_EMAIL],
-                    data=user_input,
+                    title=email,
+                    data={CONF_EMAIL: email, CONF_PASSWORD: password},
                 )
 
-        data_schema = vol.Schema(
+        return self.async_show_form(
+            step_id="user",
+            data_schema=_USER_SCHEMA,
+            errors=errors,
+        )
+
+
+    async def async_step_reauth(
+        self, entry_data: dict[str, Any]
+    ) -> ConfigFlowResult:
+        """Handle reauthentication when stored credentials stop working."""
+        return await self.async_step_reauth_confirm()
+
+    async def async_step_reauth_confirm(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Validate new credentials and update the existing entry."""
+        entry = self._get_reauth_entry()
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            email = str(
+                user_input.get(CONF_EMAIL, entry.data.get(CONF_EMAIL, ""))
+            ).strip()
+            password = str(user_input[CONF_PASSWORD])
+            api: VideoloftAPI | None = None
+            try:
+                api = VideoloftAPI(email, password, self.hass)
+                await api.authenticate()
+            except VideoloftApiAuthError:
+                errors["base"] = "invalid_auth"
+            except VideoloftApiClientError:
+                errors["base"] = "cannot_connect"
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.error(
+                    "Unexpected error during Videoloft reauthentication (%s)",
+                    type(err).__name__,
+                )
+                errors["base"] = "unknown"
+            finally:
+                if api is not None:
+                    try:
+                        await api.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+            if not errors and email != entry.unique_id:
+                duplicate = any(
+                    other.entry_id != entry.entry_id
+                    and other.unique_id == email
+                    for other in self.hass.config_entries.async_entries(DOMAIN)
+                )
+                if duplicate:
+                    errors["base"] = "already_configured"
+            if not errors:
+                return self.async_update_reload_and_abort(
+                    entry,
+                    unique_id=email,
+                    title=email,
+                    data={
+                        **entry.data,
+                        CONF_EMAIL: email,
+                        CONF_PASSWORD: password,
+                    },
+                    reason="reauth_successful",
+                )
+        return self.async_show_form(
+            step_id="reauth_confirm",
+            data_schema=vol.Schema(
+                {
+                    vol.Required(
+                        CONF_EMAIL,
+                        default=entry.data.get(CONF_EMAIL, ""),
+                    ): str,
+                    vol.Required(CONF_PASSWORD): str,
+                }
+            ),
+            errors=errors,
+        )
+
+
+class VideoloftOptionsFlow(OptionsFlow):
+    """Manage Videoloft account options while preserving LPR triggers."""
+
+    @staticmethod
+    def _options_schema(
+        triggers: list[Any], options: dict[str, Any] | None = None
+    ) -> vol.Schema:
+        """Build the options schema preserving LPR triggers and live options."""
+        options = options or {}
+        return vol.Schema(
             {
-                vol.Required(CONF_EMAIL): str,
-                vol.Required(CONF_PASSWORD): str,
+                vol.Optional(LPR_TRIGGER_STORAGE_KEY, default=triggers): list,
+                vol.Optional(
+                    "idle_timeout",
+                    default=options.get("idle_timeout", LIVE_IDLE_TIMEOUT),
+                ): vol.All(vol.Coerce(int), vol.Range(min=5, max=300)),
+                vol.Optional(
+                    "protocol",
+                    default=options.get("protocol", "webrtc"),
+                ): vol.In(["webrtc", "hls"]),
+                vol.Optional(
+                    "event_poll_interval",
+                    default=options.get(
+                        "event_poll_interval", EVENT_POLL_INTERVAL
+                    ),
+                ): vol.All(vol.Coerce(int), vol.Range(min=30, max=600)),
             }
         )
 
-        return self.async_show_form(
-            step_id="user", data_schema=data_schema, errors=errors
-        )
+    async def async_step_init(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Manage Videoloft options."""
+        entry = self.config_entry
 
-    @staticmethod
-    @callback
-    def async_get_options_flow(config_entry):
-        """Get the options flow for this handler."""
-        return VideoloftOptionsFlowHandler(config_entry)
-
-    async def async_step_unload(self, user_input=None) -> FlowResult:
-        """Handle unloading of the integration."""
         if user_input is not None:
-            return self.async_create_entry(title="", data={})
-        
-        return self.async_show_form(
-            step_id="unload",
-            data_schema=vol.Schema({}),
-            description_placeholders={"name": self._get_entry_title()},
-        )
-        
-    def _get_entry_title(self) -> str:
-        """Get the title for the current entry."""
-        if hasattr(self, '_entry_data') and CONF_EMAIL in self._entry_data:
-            return self._entry_data[CONF_EMAIL]
-        return "Videoloft Integration"
-
-# ----------------------------------------------------------
-# OPTIONS FLOW CLASS
-# ----------------------------------------------------------
-
-class VideoloftOptionsFlowHandler(config_entries.OptionsFlow):
-    """Handle an option flow for Videoloft."""
-
-    def __init__(self, config_entry: config_entries.ConfigEntry) -> None:
-        """Initialize the options flow."""
-        self.config_entry = config_entry
-        # Store will be initialized in async_step_init since we need hass
-
-    async def async_step_init(self, user_input=None) -> FlowResult:
-        """Manage the options."""
-        if user_input is not None:
-            # Save the updated LPR triggers
-            await self._save_triggers(user_input.get("lpr_triggers", []))
-            return self.async_create_entry(title="", data=user_input)
-
-        # Load existing LPR triggers
-        try:
-            data = await self._load_triggers()
-        except Exception as e:
-            _LOGGER.error(f"Error loading LPR triggers: {e}")
-            data = []
-
-        data_schema = vol.Schema({
-            vol.Optional("lpr_triggers", default=data): vol.All(
-                cv.ensure_list,
-                [vol.Schema({
-                    vol.Required("uidd"): str,
-                    vol.Required("license_plate"): str,
-                    vol.Optional("make", default=""): str,
-                    vol.Optional("model", default=""): str, 
-                    vol.Optional("color", default=""): str,
-                })]
+            raw_triggers = user_input.get(LPR_TRIGGER_STORAGE_KEY, [])
+            triggers = (
+                list(raw_triggers)
+                if isinstance(raw_triggers, (list, tuple))
+                else []
             )
-        })
+
+            try:
+                from .lpr import async_save_triggers_store
+
+                await async_save_triggers_store(self.hass, entry.entry_id, triggers)
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.error(
+                    "Unable to save Videoloft LPR triggers (%s)", type(err).__name__
+                )
+                return self.async_show_form(
+                    step_id="init",
+                    data_schema=self._options_schema(triggers, entry.options),
+                    errors={"base": "unknown"},
+                )
+
+            runtime = get_runtime(self.hass, entry.entry_id)
+            lpr_coordinator = getattr(runtime, "lpr", None) if runtime else None
+            if lpr_coordinator is not None:
+                try:
+                    await lpr_coordinator.async_reload_triggers()
+                except Exception as err:  # noqa: BLE001
+                    _LOGGER.warning(
+                        "Unable to reload Videoloft LPR triggers (%s)",
+                        type(err).__name__,
+                    )
+
+            saved: dict[str, Any] = {
+                LPR_TRIGGER_STORAGE_KEY: triggers,
+                "idle_timeout": int(
+                    user_input.get("idle_timeout", LIVE_IDLE_TIMEOUT)
+                ),
+                "protocol": user_input.get("protocol", "webrtc"),
+                "event_poll_interval": int(
+                    user_input.get(
+                        "event_poll_interval", EVENT_POLL_INTERVAL
+                    )
+                ),
+            }
+            return self.async_create_entry(title="", data=saved)
+
+        triggers: Any = None
+        try:
+            from .lpr import async_load_triggers_store
+
+            triggers = await async_load_triggers_store(self.hass, entry.entry_id)
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.error(
+                "Unable to load Videoloft LPR triggers (%s)", type(err).__name__
+            )
+
+        if not isinstance(triggers, list):
+            stored = entry.options.get(LPR_TRIGGER_STORAGE_KEY, [])
+            triggers = list(stored) if isinstance(stored, (list, tuple)) else []
 
         return self.async_show_form(
             step_id="init",
-            data_schema=data_schema,
-            description_placeholders={}
+            data_schema=self._options_schema(triggers, entry.options),
         )
-
-    async def _get_storage(self):
-        store = storage.Store(
-            self.hass, 
-            LPR_STORAGE_VERSION,
-            f"{DOMAIN}_{LPR_STORAGE_KEY}_{self.config_entry.entry_id}"
-        )
-        return store
-
-    async def _load_triggers(self):
-        store = await self._get_storage()
-        return await store.async_load() or []
-
-    async def _save_triggers(self, triggers):
-        store = await self._get_storage()
-        await store.async_save(triggers)
