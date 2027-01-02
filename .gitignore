@@ -1,31 +1,3 @@
-# Publishable repository layout only.
-/*
-!/.gitignore
-!/README.md
-!/LICENSE
-!/THIRD_PARTY_NOTICES.md
-!/hacs.json
-!/pyproject.toml
-!/requirements-dev.txt
-!/custom_components/
-!/tests/
-!/docs/
-
-/custom_components/*
-!/custom_components/videoloft/
-/docs/*
-!/docs/screenshots/
-/docs/screenshots/*
-!/docs/screenshots/*.webp
-/tests/*
-!/tests/*.py
-
-# Exclude local configuration, caches, notes and generated outputs.
-.*
-!/.gitignore
-*.md
-!README.md
-!THIRD_PARTY_NOTICES.md
 __pycache__/
 *.py[cod]
 .pytest_cache/
@@ -34,12 +6,9 @@ node_modules/
 dist/
 test-results/
 playwright-report/
+.env
+.env.*
 secrets/
-secrets.yaml
-*.pem
-*.key
-*.p12
-*.pfx
 *.sqlite*
 *.log
-*.zip
+

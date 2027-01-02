@@ -154,8 +154,8 @@ export const DEFAULT_APPEARANCE = Object.freeze({
   scheme: "system",
 });
 
-/* Colour maths and theme generation. Tokens are colour data only;
-   no CSS or URLs are ever imported. */
+/* Colour maths and theme generation ported from the reference appearance
+   module. Tokens are colour data only; no CSS or URLs are ever imported. */
 
 const OKLCH = /^oklch\(([0-9.]+) ([0-9.]+) ([0-9.]+)\)$/;
 const HEX = /^#[0-9a-f]{6}$/i;

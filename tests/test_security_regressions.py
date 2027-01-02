@@ -13,8 +13,11 @@ import hashlib
 import hmac
 import json
 import logging
+import os
 from pathlib import Path
 import re
+import shutil
+import subprocess
 import sys
 import types
 from types import SimpleNamespace
@@ -3034,3 +3037,283 @@ def test_panel_js_has_no_unsafe_dom_sinks_or_external_cdn() -> None:
             assert any(url.startswith(host) for host in allowed_hosts), (
                 f"Unexpected external URL in {path.name}: {url}"
             )
+
+
+def _playwright_paths() -> tuple[str | None, Path | None, Path | None]:
+    node = shutil.which("node")
+    default_module = (
+        Path.home()
+        / ".npm/_npx/e41f203b7505f1fb/node_modules/playwright/index.mjs"
+    )
+    module_env = os.environ.get("PLAYWRIGHT_MODULE")
+    if module_env:
+        playwright_module = Path(module_env.removeprefix("file://"))
+    else:
+        playwright_module = default_module
+    chromium = Path(
+        os.environ.get(
+            "CHROMIUM_PATH",
+            str(
+                Path.home()
+                / ".cache/ms-playwright/chromium-1255/chrome-linux64/chrome"
+            ),
+        )
+    )
+    if not node or not playwright_module.is_file() or not chromium.is_file():
+        return None, None, None
+    return node, playwright_module, chromium
+
+
+def test_panel_renders_untrusted_camera_event_trigger_text_as_literal(
+    tmp_path: Path,
+) -> None:
+    """Headless Playwright: HTML payloads in names render as text, never execute."""
+    node, playwright_module, chromium = _playwright_paths()
+    if node is None or playwright_module is None or chromium is None:
+        pytest.skip("Playwright/Chromium not available in this environment")
+
+    repo_root = Path(__file__).resolve().parents[1]
+    mock_hass = repo_root / "tools" / "panel-harness" / "mock-hass.mjs"
+    fixtures = repo_root / "tools" / "panel-harness" / "fixtures.mjs"
+    if not mock_hass.is_file() or not fixtures.is_file():
+        pytest.skip("Panel harness modules are unavailable")
+
+    script = tmp_path / "panel_xss_check.mjs"
+    script.write_text(
+        f"""
+import fs from "node:fs";
+import path from "node:path";
+import {{ pathToFileURL }} from "node:url";
+
+const PANEL_DIR = {json.dumps(str(PANEL_DIR))};
+const CHROMIUM = {json.dumps(str(chromium))};
+const mockHassUrl = pathToFileURL({json.dumps(str(mock_hass))}).href;
+const fixturesUrl = pathToFileURL({json.dumps(str(fixtures))}).href;
+const playwrightUrl = pathToFileURL({json.dumps(str(playwright_module))}).href;
+
+let chromium;
+try {{
+  const mod = await import(playwrightUrl);
+  chromium = mod.chromium;
+}} catch (error) {{
+  console.log("PLAYWRIGHT_UNAVAILABLE:" + String(error));
+  process.exit(3);
+}}
+const {{ buildPageHtml }} = await import(mockHassUrl);
+const {{ baseConfig, makeCameras, makeEvents }} = await import(fixturesUrl);
+
+const payload = '<img src=x onerror="window.__xss=(window.__xss||0)+1">"><script>window.__xss=3</script>';
+const cameras = makeCameras(2, "entry-1").map((camera) => ({{
+  ...camera,
+  online: false,
+  status: "offline",
+  capabilities: {{ ...camera.capabilities, mainstream_live: false }},
+}}));
+cameras[0] = {{
+  ...cameras[0],
+  name: payload,
+  model: payload,
+  tags: [payload],
+}};
+const events = makeEvents(cameras, {{ count: 2 }}).map((event) => ({{
+  ...event,
+  camera_name: payload,
+  labels: [payload],
+}}));
+const triggers = [{{
+  uidd: cameras[0].uidd,
+  license_plate: payload,
+  make: payload,
+  model: payload,
+  color: payload,
+  enabled: true,
+}}];
+const config = baseConfig({{
+  cameras,
+  events,
+  triggers,
+  supported_labels: [payload],
+  isAdmin: true,
+}});
+
+let browser;
+try {{
+  browser = await chromium.launch({{
+    headless: true,
+    executablePath: CHROMIUM,
+    args: ["--no-sandbox", "--disable-dev-shm-usage"],
+  }});
+}} catch (error) {{
+  console.log("PLAYWRIGHT_UNAVAILABLE:" + String(error));
+  process.exit(3);
+}}
+
+const MIME = {{
+  ".js": "text/javascript; charset=utf-8",
+  ".mjs": "text/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+}};
+
+try {{
+  const context = await browser.newContext({{ viewport: {{ width: 1280, height: 900 }} }});
+  const page = await context.newPage();
+  const errors = [];
+  const external = [];
+  page.on("pageerror", (error) => errors.push(String(error)));
+  page.on("console", (message) => {{
+    if (message.type() === "error") errors.push(message.text());
+  }});
+  page.on("request", (request) => {{
+    const url = request.url();
+    if (/^https?:/i.test(url) && !url.startsWith("http://vl.test/")) external.push(url);
+  }});
+  await page.route("http://vl.test/**", async (route) => {{
+    const request = route.request();
+    const url = new URL(request.url());
+    const pathname = url.pathname;
+    if (pathname === "/") {{
+      return route.fulfill({{
+        status: 200,
+        contentType: "text/html; charset=utf-8",
+        body: buildPageHtml({{ config, theme: "dark", appearance: null }}),
+      }});
+    }}
+    if (pathname === "/favicon.ico") return route.fulfill({{ status: 204, body: "" }});
+    if (pathname.startsWith("/videoloft_panel/")) {{
+      let relative;
+      try {{
+        relative = decodeURIComponent(pathname.slice("/videoloft_panel/".length));
+      }} catch {{
+        return route.fulfill({{ status: 400, body: "bad path" }});
+      }}
+      const file = path.resolve(PANEL_DIR, relative);
+      if (!file.startsWith(PANEL_DIR + path.sep) && file !== PANEL_DIR) {{
+        return route.fulfill({{ status: 404, body: "not found" }});
+      }}
+      if (!fs.existsSync(file) || !fs.statSync(file).isFile()) {{
+        return route.fulfill({{ status: 404, body: "not found" }});
+      }}
+      return route.fulfill({{
+        status: 200,
+        contentType: MIME[path.extname(file)] || "application/octet-stream",
+        body: fs.readFileSync(file),
+      }});
+    }}
+    if (pathname.startsWith("/api/videoloft/media/")) {{
+      return route.fulfill({{
+        status: 200,
+        contentType: "image/svg+xml",
+        body: '<svg xmlns="http://www.w3.org/2000/svg" width="64" height="36"></svg>',
+      }});
+    }}
+    return route.fulfill({{ status: 404, body: "not found" }});
+  }});
+  await page.goto("http://vl.test/", {{ waitUntil: "domcontentloaded" }});
+  await page.waitForFunction(() => Boolean(window.__harness && window.__harness.panel && window.__harness.panel.hass), null, {{ timeout: 9000 }});
+  await page.waitForTimeout(350);
+
+  const inspect = async (stage) => page.evaluate((stageName) => {{
+    const shadow = (window.__harness && window.__harness.shadow) || document;
+    const bad = Array.from(
+      shadow.querySelectorAll("img[src='x'], script, iframe, object, embed, [onerror]"),
+    );
+    return {{
+      stage: stageName,
+      text: shadow.textContent || "",
+      badCount: bad.length,
+      badTags: bad.map((node) => node.tagName),
+      xss: window.__xss || 0,
+    }};
+  }}, stage);
+
+  const stages = [];
+  stages.push(await inspect("live"));
+
+  await page.locator('[data-testid="tab-events"]').click({{ timeout: 6000 }});
+  await page.waitForSelector('[data-testid="events-view"]:not([hidden])', {{ timeout: 7000 }});
+  await page.waitForTimeout(450);
+  stages.push(await inspect("events"));
+
+  // Automations view is a standalone ES module; mount it with a synthetic
+  // client carrying the same HTML payload in trigger fields and camera names.
+  const automationsStage = await page.evaluate(async (payloadText) => {{
+    const mod = await import("/videoloft_panel/automations.js");
+    const host = document.createElement("div");
+    host.id = "automations-security-host";
+    document.body.appendChild(host);
+    const client = {{
+      async listTriggers() {{
+        return {{
+          triggers: [{{
+            uidd: "100.1",
+            license_plate: payloadText,
+            make: payloadText,
+            model: payloadText,
+            color: payloadText,
+            enabled: true,
+          }}],
+          cameras: [{{ uidd: "100.1", name: payloadText }}],
+          editable: true,
+        }};
+      }},
+      async addTrigger() {{ return {{ triggers: [] }}; }},
+      async deleteTrigger() {{ return {{ triggers: [] }}; }},
+      async setTriggerEnabled() {{ return {{ triggers: [] }}; }},
+    }};
+    const ctx = {{
+      isAdmin: () => true,
+      openUrl: () => false,
+      showToast: () => undefined,
+    }};
+    const view = mod.createAutomationsView(client, ctx);
+    host.appendChild(view.element);
+    await view.activate();
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    const bad = Array.from(
+      host.querySelectorAll("img[src='x'], script, iframe, object, embed, [onerror]"),
+    );
+    return {{
+      stage: "automations",
+      text: host.textContent || "",
+      badCount: bad.length,
+      badTags: bad.map((node) => node.tagName),
+      xss: window.__xss || 0,
+    }};
+  }}, payload);
+  stages.push(automationsStage);
+
+  console.log(JSON.stringify({{ stages, errors, external }}));
+  await browser.close();
+}} catch (error) {{
+  try {{ await browser.close(); }} catch {{}}
+  console.error(String((error && error.stack) || error));
+  process.exit(1);
+}}
+""",
+        encoding="utf-8",
+    )
+    completed = subprocess.run(
+        [node, str(script)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    if completed.returncode == 3 or "PLAYWRIGHT_UNAVAILABLE" in completed.stdout:
+        pytest.skip(f"Playwright unavailable: {completed.stdout.strip()[:300]}")
+    assert completed.returncode == 0, completed.stderr or completed.stdout
+    payload_lines = [
+        line for line in completed.stdout.strip().splitlines() if line.startswith("{")
+    ]
+    assert payload_lines, completed.stdout
+    result = json.loads(payload_lines[-1])
+    assert result["errors"] == []
+    assert result["external"] == []
+    for stage in result["stages"]:
+        assert stage["xss"] == 0, stage
+        assert stage["badCount"] == 0, f"{stage['stage']} injected: {stage['badTags']}"
+        assert "<img src=x onerror=" in stage["text"], stage["stage"]
+        assert "<script>window.__xss=3</script>" in stage["text"], stage["stage"]

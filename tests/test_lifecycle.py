@@ -536,7 +536,7 @@ def test_manifest_contract_and_dependencies_are_valid():
 
     assert manifest["domain"] == DOMAIN
     assert manifest["name"] == "Videoloft"
-    assert manifest["version"] == "2.0.0"
+    assert manifest["version"] == "2.0.1"
     assert manifest["config_flow"] is True
     assert manifest["integration_type"] == "hub"
     assert manifest["iot_class"] == "cloud_polling"

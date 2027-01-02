@@ -1479,7 +1479,7 @@ const PLAYBACK_CSS = `
     inset-block: 0;
   }
 }
-/* Timeline layout and controls -------------------------------- */
+/* NVR-style Timeline parity refinements -------------------------------- */
 .vl-player { border: 0; border-radius: 0; background: transparent; overflow: visible; }
 .vl-player-head {
   position: absolute;

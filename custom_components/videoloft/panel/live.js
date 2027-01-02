@@ -1989,7 +1989,7 @@ const LIVE_CSS = `
     border-top-color: currentColor;
   }
 }
-/* Focused camera viewer ------------------------------------------ */
+/* Focused camera viewer parity ------------------------------------------ */
 .vl-live .vl-focus .vl-card > .vl-card-meta { display: none; }
 .vl-live .vl-focus .vl-camera-tools {
   display: flex;

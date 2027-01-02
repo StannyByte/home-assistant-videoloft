@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import logging
+import posixpath
 import re
 import time
 from typing import Any
@@ -61,6 +62,32 @@ _ALLOWED_SEGMENT_TYPES = frozenset(
         "application/octet-stream",
     }
 )
+_PLAYLIST_CONTENT_TYPES = frozenset(
+    {
+        "application/vnd.apple.mpegurl",
+        "application/x-mpegurl",
+        "audio/mpegurl",
+        "audio/x-mpegurl",
+    }
+)
+_UPSTREAM_RETRY_DELAY_SECONDS = 0.1
+_UPSTREAM_MEDIA_RETRY_MAX_DELAY_SECONDS = 1.0
+# Keep live proxy requests bounded well below HA stream's 30s timestamp gap.
+_UPSTREAM_MEDIA_TIMEOUT_SECONDS = 6.0
+_UPSTREAM_MEDIA_RECOVERY_PROBE_SECONDS = 0.5
+_UPSTREAM_MEDIA_INITIAL_BUDGET_SECONDS = 8.0
+_UPSTREAM_MEDIA_COLD_START_BUDGET_SECONDS = 15.0
+_UPSTREAM_MEDIA_TOTAL_BUDGET_SECONDS = 20.0
+_UPSTREAM_SEGMENT_BUDGET_SECONDS = 10.0
+_UPSTREAM_REFERER = "https://app.videoloft.com/"
+_UPSTREAM_ORIGIN = "https://app.videoloft.com"
+_PLAYLIST_STATE_EXTRA_KEY = "live_playlist_sequence_state"
+_PLAYLIST_STATE_MAX = 64
+_PLAYLIST_STATE_TTL_SECONDS = 1800.0
+_MEDIA_SEQUENCE_RE = re.compile(r"^#EXT-X-MEDIA-SEQUENCE\s*:\s*(\S+)\s*$")
+_DISCONTINUITY_SEQUENCE_RE = re.compile(
+    r"^#EXT-X-DISCONTINUITY-SEQUENCE\s*:\s*(\S+)\s*$"
+)
 
 
 class PlaylistError(ValueError):
@@ -74,6 +101,143 @@ class _MediaContext:
     camera: dict[str, Any]
 
 
+@dataclass
+class _PlaylistSequenceState:
+    """Monotonic media sequence mapping for one signed live HLS token."""
+
+    initialized: bool = False
+    upstream_start: int = 0
+    synthetic_start: int = 0
+    offset: int = 0
+    last_synthetic_end: int = -1
+    discontinuity_sequence: int = 0
+
+
+def _live_playlist_sequence_state(
+    runtime: VideoloftRuntime, claims: dict[str, Any]
+) -> _PlaylistSequenceState:
+    """Return bounded per-token playlist sequence state."""
+    states = runtime.extra.get(_PLAYLIST_STATE_EXTRA_KEY)
+    if not isinstance(states, dict):
+        states = {}
+        runtime.extra[_PLAYLIST_STATE_EXTRA_KEY] = states
+    now = time.monotonic()
+    for key, value in list(states.items()):
+        if (
+            not isinstance(value, tuple)
+            or len(value) != 2
+            or now - float(value[0]) > _PLAYLIST_STATE_TTL_SECONDS
+        ):
+            states.pop(key, None)
+    key = (
+        claims.get("exp"),
+        claims.get("cam"),
+        claims.get("viewer"),
+        claims.get("q"),
+    )
+    entry = states.get(key)
+    if (
+        isinstance(entry, tuple)
+        and len(entry) == 2
+        and isinstance(entry[1], _PlaylistSequenceState)
+    ):
+        states[key] = (now, entry[1])
+        return entry[1]
+    state = _PlaylistSequenceState()
+    states[key] = (now, state)
+    if len(states) > _PLAYLIST_STATE_MAX:
+        oldest = min(states, key=lambda item: states[item][0])
+        states.pop(oldest, None)
+    return state
+
+
+def _parse_sequence_tag(value: str, tag: str) -> int:
+    if not value.isascii() or not value.isdigit():
+        raise PlaylistError(f"Invalid {tag}")
+    parsed = int(value)
+    if parsed < 0:
+        raise PlaylistError(f"Invalid {tag}")
+    return parsed
+
+
+def _plan_playlist_sequence(
+    lines: list[str], state: _PlaylistSequenceState
+) -> tuple[_PlaylistSequenceState, int, bool] | None:
+    """Plan a monotonic media sequence for an upstream media playlist."""
+    upstream_start: int | None = None
+    upstream_disc: int | None = None
+    segment_count = 0
+    media_playlist = False
+    for line in lines:
+        stripped = line.strip().lstrip("\ufeff")
+        if stripped.startswith("#EXTINF"):
+            segment_count += 1
+            media_playlist = True
+            continue
+        if stripped.startswith(
+            (
+                "#EXT-X-TARGETDURATION",
+                "#EXT-X-PART:",
+                "#EXT-X-PRELOAD-HINT",
+                "#EXT-X-MAP",
+            )
+        ):
+            media_playlist = True
+        match = _MEDIA_SEQUENCE_RE.match(stripped)
+        if match and upstream_start is None:
+            upstream_start = _parse_sequence_tag(
+                match.group(1), "media sequence"
+            )
+            continue
+        match = _DISCONTINUITY_SEQUENCE_RE.match(stripped)
+        if match and upstream_disc is None:
+            upstream_disc = _parse_sequence_tag(
+                match.group(1), "discontinuity sequence"
+            )
+    if not media_playlist:
+        return None
+
+    current = replace(state)
+    start = 0 if upstream_start is None else upstream_start
+    if not current.initialized:
+        current.initialized = True
+        current.upstream_start = start
+        current.synthetic_start = start
+        current.offset = 0
+        current.last_synthetic_end = start + segment_count - 1
+        if upstream_disc is not None:
+            current.discontinuity_sequence = upstream_disc
+    else:
+        if start < current.upstream_start:
+            # Upstream restart/republish: continue the client's media sequence
+            # and advance the discontinuity sequence instead of rewinding.
+            current.synthetic_start = max(
+                current.last_synthetic_end + 1,
+                current.synthetic_start + 1,
+            )
+            current.offset = current.synthetic_start - start
+            current.discontinuity_sequence += 1
+        else:
+            current.synthetic_start = start + current.offset
+        current.upstream_start = start
+        current.last_synthetic_end = max(
+            current.last_synthetic_end,
+            current.synthetic_start + segment_count - 1,
+        )
+    write_discontinuity = (
+        upstream_disc is not None or current.discontinuity_sequence > 0
+    )
+    return current, current.synthetic_start, write_discontinuity
+
+
+def _is_media_playlist(playlist: str) -> bool:
+    """Return True when an HLS playlist carries media rather than variants."""
+    return not any(
+        line.strip().startswith("#EXT-X-STREAM-INF")
+        for line in playlist.splitlines()
+    )
+
+
 def _plain_error(status: int, text: str | None = None) -> web.Response:
     defaults = {
         401: "Unauthorized",
@@ -82,6 +246,7 @@ def _plain_error(status: int, text: str | None = None) -> web.Response:
         410: "Gone",
         413: "Payload Too Large",
         502: "Bad Gateway",
+        503: "Service Unavailable",
     }
     return web.Response(
         status=status,
@@ -142,10 +307,12 @@ async def _upstream_request(
     headers: dict[str, str],
     data: bytes | None = None,
     max_bytes: int = _DEFAULT_UPSTREAM_MAX_BYTES,
+    timeout: aiohttp.ClientTimeout | None = None,
 ) -> tuple[int, Any, bytes] | None:
     """Fetch an upstream URL with redirects disabled and a byte cap."""
     session = _get_client_session(hass)
-    timeout = aiohttp.ClientTimeout(total=SESSION_TIMEOUT)
+    if timeout is None:
+        timeout = aiohttp.ClientTimeout(total=SESSION_TIMEOUT)
     try:
         async with session.request(
             method,
@@ -167,8 +334,27 @@ async def _upstream_request(
     return status, resp_headers, body
 
 
+def _media_headers(
+    *,
+    accept: str = "*/*",
+    extra: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """Build explicit upstream media headers without forwarding client data."""
+    headers = {
+        "User-Agent": "VideoloftHA/1.0",
+        "Accept": accept,
+        "Referer": _UPSTREAM_REFERER,
+    }
+    if extra:
+        headers.update(extra)
+    return headers
+
+
 async def _upstream_auth_headers(
-    runtime: VideoloftRuntime, extra: dict[str, str] | None = None
+    runtime: VideoloftRuntime,
+    extra: dict[str, str] | None = None,
+    *,
+    accept: str = "*/*",
 ) -> dict[str, str] | None:
     try:
         token = await runtime.api.get_token()
@@ -176,10 +362,146 @@ async def _upstream_auth_headers(
         return None
     if not isinstance(token, str) or not token:
         return None
-    headers = {"Authorization": f"ManythingToken {token}"}
-    if extra:
-        headers.update(extra)
+    headers = _media_headers(accept=accept, extra=extra)
+    headers["Authorization"] = f"ManythingToken {token}"
     return headers
+
+
+async def _refresh_upstream_token(
+    runtime: VideoloftRuntime, failed_token: str
+) -> str | None:
+    """Refresh one rejected upstream token without logging credentials."""
+    api = runtime.api
+    try:
+        refresher = getattr(api, "_refresh_after_unauthorized", None)
+        if callable(refresher):
+            token = await refresher(failed_token)
+        else:
+            refresh = getattr(api, "refresh_token", None)
+            if callable(refresh):
+                await refresh()
+            token = await api.get_token()
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        return None
+    if isinstance(token, str) and token and token != failed_token:
+        return token
+    return None
+
+
+async def _upstream_get_retry(
+    hass: HomeAssistant,
+    url: str,
+    *,
+    headers: dict[str, str],
+    max_bytes: int = _DEFAULT_UPSTREAM_MAX_BYTES,
+) -> tuple[int, Any, bytes] | None:
+    """Fetch an idempotent upstream media resource with one bounded retry."""
+    result: tuple[int, Any, bytes] | None = None
+    for attempt in range(2):
+        result = await _upstream_request(
+            hass, "GET", url, headers=headers, max_bytes=max_bytes
+        )
+        if result is not None:
+            status = int(result[0])
+            if status not in (404, 408, 410, 429) and status < 500:
+                return result
+        if attempt == 0:
+            await asyncio.sleep(_UPSTREAM_RETRY_DELAY_SECONDS)
+    return result
+
+
+async def _upstream_media_get(
+    hass: HomeAssistant,
+    runtime: VideoloftRuntime,
+    url: str,
+    *,
+    max_bytes: int = _DEFAULT_UPSTREAM_MAX_BYTES,
+    accept: str = "*/*",
+    extra_headers: dict[str, str] | None = None,
+    deadline: float | None = None,
+) -> tuple[int, Any, bytes] | None:
+    """GET upstream media with one token refresh and bounded transient retry."""
+    loop = asyncio.get_running_loop()
+    if deadline is None:
+        deadline = loop.time() + _UPSTREAM_MEDIA_TOTAL_BUDGET_SECONDS
+    remaining = deadline - loop.time()
+    if remaining <= 0:
+        return None
+    try:
+        token = await asyncio.wait_for(
+            runtime.api.get_token(), timeout=remaining
+        )
+    except asyncio.CancelledError:
+        raise
+    except TimeoutError:
+        return None
+    except Exception:
+        return None
+    if not isinstance(token, str) or not token:
+        return None
+    headers = _media_headers(accept=accept, extra=extra_headers)
+    headers["Authorization"] = f"ManythingToken {token}"
+    refreshed = False
+    result: tuple[int, Any, bytes] | None = None
+    delay = _UPSTREAM_RETRY_DELAY_SECONDS
+    attempts = 0
+    while True:
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            return result
+        request_timeout = aiohttp.ClientTimeout(
+            total=min(_UPSTREAM_MEDIA_TIMEOUT_SECONDS, remaining),
+            connect=min(5.0, _UPSTREAM_MEDIA_TIMEOUT_SECONDS, remaining),
+            sock_read=min(_UPSTREAM_MEDIA_TIMEOUT_SECONDS, remaining),
+        )
+        result = await _upstream_request(
+            hass,
+            "GET",
+            url,
+            headers=headers,
+            max_bytes=max_bytes,
+            timeout=request_timeout,
+        )
+        attempts += 1
+        status = int(result[0]) if result is not None else None
+        if status == 401 and not refreshed:
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                return None
+            try:
+                new_token = await asyncio.wait_for(
+                    _refresh_upstream_token(runtime, token), timeout=remaining
+                )
+            except asyncio.CancelledError:
+                raise
+            except TimeoutError:
+                return None
+            if new_token:
+                refreshed = True
+                token = new_token
+                headers["Authorization"] = f"ManythingToken {token}"
+                continue
+            return result
+        transient = status is None or status >= 500 or status in (
+            404,
+            408,
+            410,
+            429,
+        )
+        if not transient:
+            return result
+        if status in (404, 408, 410, 429) and attempts >= 2:
+            return result
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            return result
+        # Upstream live edges can answer 5xx for several seconds while
+        # rotating/republishing. Keep retrying within the request deadline
+        # instead of surfacing a short 502 to libav's HLS demuxer.
+        await asyncio.sleep(min(delay, remaining))
+        delay = min(delay * 2, _UPSTREAM_MEDIA_RETRY_MAX_DELAY_SECONDS)
 
 
 def _validate_base_stream_url(base_url: str) -> tuple[str, str, str]:
@@ -239,19 +561,62 @@ def _validate_relative_path(raw_path: str) -> str:
     return unquote(raw_path)
 
 
-def _parse_relative_uri(uri: str) -> tuple[str, str]:
+def _subpath_under_base(path: str, base_dir: str) -> str:
+    if not isinstance(path, str) or not path.startswith("/") or "\\" in path:
+        raise PlaylistError("Invalid URI path")
+    if "//" in path or "/./" in path or path.endswith("/."):
+        raise PlaylistError("Invalid URI path")
+    norm = posixpath.normpath(path)
+    if norm == base_dir.rstrip("/") or not norm.startswith(base_dir):
+        raise PlaylistError("URI outside stream")
+    return _validate_relative_path(norm[len(base_dir) :])
+
+
+def _resolve_playlist_uri(
+    uri: str,
+    *,
+    scheme: str,
+    netloc: str,
+    base_dir: str,
+    playlist_path: str = "",
+) -> tuple[str, str]:
+    """Resolve one playlist URI to a safe path relative to the stream base."""
     if not isinstance(uri, str) or not uri.strip():
         raise PlaylistError("Missing URI")
     raw = uri.strip()
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
+        raise PlaylistError("Invalid URI")
     try:
         split = urlsplit(raw)
     except ValueError as err:
         raise PlaylistError("Invalid URI") from err
-    if split.scheme or split.netloc or split.fragment:
-        raise PlaylistError("Absolute URI not allowed")
+    if split.fragment:
+        raise PlaylistError("Invalid URI fragment")
     if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in split.query):
         raise PlaylistError("Invalid URI query")
-    return _validate_relative_path(split.path), split.query
+    if split.scheme or split.netloc:
+        if (
+            split.scheme.lower() != scheme.lower()
+            or split.netloc.lower() != netloc.lower()
+        ):
+            raise PlaylistError("Cross-origin URI not allowed")
+        path = _subpath_under_base(split.path, base_dir)
+    elif split.path.startswith("/"):
+        path = _subpath_under_base(split.path, base_dir)
+    else:
+        raw_path = split.path
+        if not raw_path or "\\" in raw_path or raw_path.endswith("/"):
+            raise PlaylistError("Invalid path")
+        parts = raw_path.split("/")
+        if any(part in ("", ".") for part in parts):
+            raise PlaylistError("Invalid path")
+        playlist_dir = posixpath.dirname(playlist_path or "")
+        joined = posixpath.join(playlist_dir, raw_path) if playlist_dir else raw_path
+        norm = posixpath.normpath(joined)
+        if norm in ("", ".", "..") or norm.startswith("../") or norm.startswith("/"):
+            raise PlaylistError("Invalid path")
+        path = _validate_relative_path(norm)
+    return path, split.query
 
 
 def _proxy_media_url(token: str, path: str, query: str = "") -> str:
@@ -273,14 +638,82 @@ def build_upstream_url(
     return urlunsplit((scheme, netloc, upstream_path, query, ""))
 
 
-def rewrite_hls_playlist(playlist: str, *, token: str, base_url: str) -> str:
-    """Rewrite relative HLS URIs through our scoped media proxy."""
-    _validate_base_stream_url(base_url)
+def rewrite_hls_playlist(
+    playlist: str,
+    *,
+    token: str,
+    base_url: str,
+    playlist_path: str = "",
+    sequence_state: _PlaylistSequenceState | None = None,
+) -> str:
+    """Rewrite HLS URIs through our scoped proxy, preserving same-stream scope."""
+    scheme, netloc, base_dir = _validate_base_stream_url(base_url)
     if not isinstance(token, str) or not token:
         raise PlaylistError("Missing media token")
+    playlist = playlist.lstrip("\ufeff")
+    current_path = ""
+    if playlist_path:
+        current_path = _validate_relative_path(playlist_path)
+
+    lines = playlist.splitlines()
+    plan = (
+        _plan_playlist_sequence(lines, sequence_state)
+        if sequence_state is not None
+        else None
+    )
+    media_idx: int | None = None
+    disc_idx: int | None = None
+    sequence_start = 0
+    write_disc = False
+    next_state: _PlaylistSequenceState | None = None
+    if plan is not None:
+        next_state, sequence_start, write_disc = plan
+        lines = list(lines)
+        for index, line in enumerate(lines):
+            stripped = line.strip()
+            if media_idx is None and _MEDIA_SEQUENCE_RE.match(stripped):
+                media_idx = index
+            if disc_idx is None and _DISCONTINUITY_SEQUENCE_RE.match(stripped):
+                disc_idx = index
+        if media_idx is None:
+            insert_at = (
+                1
+                if lines and lines[0].strip().lstrip("\ufeff") == "#EXTM3U"
+                else 0
+            )
+            lines.insert(insert_at, f"#EXT-X-MEDIA-SEQUENCE:{sequence_start}")
+            if disc_idx is not None and disc_idx >= insert_at:
+                disc_idx += 1
+            media_idx = insert_at
+        if write_disc and disc_idx is None:
+            disc_idx = media_idx + 1
+            lines.insert(
+                disc_idx,
+                f"#EXT-X-DISCONTINUITY-SEQUENCE:{next_state.discontinuity_sequence}",
+            )
+
+    def _resolve(value: str) -> str:
+        path, query = _resolve_playlist_uri(
+            value,
+            scheme=scheme,
+            netloc=netloc,
+            base_dir=base_dir,
+            playlist_path=current_path,
+        )
+        return _proxy_media_url(token, path, query)
 
     rewritten: list[str] = []
-    for line in playlist.splitlines():
+    for index, line in enumerate(lines):
+        if next_state is not None:
+            if index == media_idx:
+                rewritten.append(f"#EXT-X-MEDIA-SEQUENCE:{sequence_start}")
+                continue
+            if index == disc_idx and write_disc:
+                rewritten.append(
+                    "#EXT-X-DISCONTINUITY-SEQUENCE:"
+                    f"{next_state.discontinuity_sequence}"
+                )
+                continue
         stripped = line.strip()
         if not stripped:
             rewritten.append(line)
@@ -291,12 +724,10 @@ def rewrite_hls_playlist(playlist: str, *, token: str, base_url: str) -> str:
                 if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in ('"', "'"):
                     value = raw[1:-1]
                 elif raw[:1] in ('"', "'"):
-                    # Unterminated quoted attribute value.
                     raise PlaylistError("Invalid URI attribute")
                 else:
                     value = raw.strip()
-                path, query = _parse_relative_uri(value)
-                return f'URI="{_proxy_media_url(token, path, query)}"'
+                return f'URI="{_resolve(value)}"'
 
             if len(_URI_ATTR_RE.findall(line)) != len(
                 re.findall(r"URI\s*=", line)
@@ -308,9 +739,10 @@ def rewrite_hls_playlist(playlist: str, *, token: str, base_url: str) -> str:
                 raise
             rewritten.append(new_line)
             continue
-        path, query = _parse_relative_uri(stripped)
-        rewritten.append(_proxy_media_url(token, path, query))
+        rewritten.append(_resolve(stripped))
 
+    if sequence_state is not None and next_state is not None:
+        sequence_state.__dict__.update(next_state.__dict__)
     result = "\n".join(rewritten)
     if playlist.endswith(("\n", "\r")):
         result += "\n"
@@ -381,34 +813,92 @@ class _MediaBaseView(HomeAssistantView):
             return None, _plain_error(410)
         camera_uidd = context.claims["cam"]
         viewer = context.claims["viewer"]
+        is_native = isinstance(viewer, str) and viewer.startswith("ha_native:")
+        prefer = "hls" if expected_kind == KIND_LIVE_HLS else "webrtc"
+        if is_native:
+            # Native HA camera streams only fetch this signed URL when playback
+            # actually starts, so creating the on-demand session here preserves
+            # zero upstream activity for idle cameras. A concurrent request can
+            # arrive while the first start is still in flight; joining the
+            # start lock or retrying a transient failure avoids a spurious 410.
+            for attempt in range(2):
+                session = live.get_session(camera_uidd)
+                try:
+                    touched = await live.async_touch(camera_uidd, viewer)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    return None, _plain_error(502)
+                if (
+                    touched
+                    and session is not None
+                    and getattr(session, "state", None) == "active"
+                ):
+                    break
+                try:
+                    session_started = await live.async_start(
+                        camera_uidd, viewer, prefer=prefer
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    return None, _plain_error(503)
+                state = getattr(session_started, "state", None)
+                if state == "active":
+                    try:
+                        touched = await live.async_touch(camera_uidd, viewer)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        return None, _plain_error(503)
+                    break
+                if attempt == 0 and state == "error":
+                    await asyncio.sleep(0.15)
+                elif state in ("starting", "unavailable", "error"):
+                    # Stream worker retries 5xx with bounded backoff; a 410
+                    # makes libav treat the playlist URL as permanently gone.
+                    break
+            session = live.get_session(camera_uidd)
+            if session is None:
+                return None, _plain_error(410)
+            if getattr(session, "state", None) != "active":
+                return None, _plain_error(503)
+            if not touched:
+                return None, _plain_error(503)
+            return (context, session), None
         try:
             touched = await live.async_touch(camera_uidd, viewer)
         except asyncio.CancelledError:
             raise
         except Exception:
             return None, _plain_error(502)
-        if not touched and isinstance(viewer, str) and viewer.startswith("ha_native:"):
-            # Native HA camera streams only fetch this signed URL when playback
-            # actually starts, so creating the on-demand session here preserves
-            # zero upstream activity for idle cameras.
-            try:
-                prefer = "hls" if expected_kind == KIND_LIVE_HLS else "webrtc"
-                session_started = await live.async_start(
-                    camera_uidd, viewer, prefer=prefer
-                )
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                return None, _plain_error(502)
-            if getattr(session_started, "state", None) != "active":
-                return None, _plain_error(410)
-            touched = await live.async_touch(camera_uidd, viewer)
         if not touched:
             return None, _plain_error(410)
         session = live.get_session(camera_uidd)
         if session is None or session.state != "active":
             return None, _plain_error(410)
         return (context, session), None
+
+
+def _select_media_candidates(
+    session: Any,
+    quality: str,
+    hd_attr: str,
+    sd_attr: str,
+) -> list[str]:
+    """Return ordered upstream URLs for the requested quality."""
+    hd_url = getattr(session, hd_attr, None)
+    sd_url = getattr(session, sd_attr, None)
+    hd = hd_url if isinstance(hd_url, str) and hd_url else None
+    sd = sd_url if isinstance(sd_url, str) and sd_url else None
+    if quality == "sd":
+        return [sd] if sd else []
+    candidates: list[str] = []
+    if hd:
+        candidates.append(hd)
+    if sd and sd not in candidates:
+        candidates.append(sd)
+    return candidates
 
 
 class MediaThumbnailView(_MediaBaseView):
@@ -476,43 +966,125 @@ class MediaHlsPlaylistView(_MediaBaseView):
             return error
         context, session = authorized
         quality = context.claims.get("q") if context.claims.get("q") in ("hd", "sd") else "hd"
-        hls_url = session.hls_url_sd if quality == "sd" else session.hls_url
-        if quality == "sd" and not hls_url:
-            return _plain_error(404)
-        if not hls_url:
+        hls_urls = _select_media_candidates(session, quality, "hls_url", "hls_url_sd")
+        if not hls_urls:
             return _plain_error(404)
         hass = _request_hass(request)
         if hass is None:
             return _plain_error(502)
-        headers = await _upstream_auth_headers(context.runtime)
-        if headers is None:
-            return _plain_error(502)
-        if range_header := request.headers.get("Range"):
-            headers["Range"] = range_header
-        try:
-            upstream = await _upstream_request(
-                hass,
-                "GET",
-                hls_url,
-                headers=headers,
-                max_bytes=_PLAYLIST_MAX_BYTES,
+        loop = asyncio.get_running_loop()
+        live = context.runtime.live
+        recover = (
+            getattr(live, "async_recover_media", None) if live is not None else None
+        )
+        viewer = context.claims.get("viewer")
+        can_recover = callable(recover) and isinstance(viewer, str) and bool(viewer)
+        media_ready = getattr(live, "media_ready", None)
+        cold_start = True
+        if callable(media_ready):
+            try:
+                cold_start = not bool(media_ready(context.claims["cam"]))
+            except Exception:
+                cold_start = False
+        else:
+            cold_start = False
+        retry_budget = (
+            _UPSTREAM_MEDIA_COLD_START_BUDGET_SECONDS
+            if cold_start
+            else _UPSTREAM_MEDIA_INITIAL_BUDGET_SECONDS
+        )
+        overall_deadline = loop.time() + _UPSTREAM_MEDIA_TOTAL_BUDGET_SECONDS
+        initial_deadline = min(overall_deadline, loop.time() + retry_budget)
+        playlist_body: bytes | None = None
+        hls_url: str | None = None
+        for phase in range(2):
+            if phase == 0:
+                if can_recover:
+                    deadline = min(
+                        initial_deadline,
+                        loop.time() + _UPSTREAM_MEDIA_RECOVERY_PROBE_SECONDS,
+                    )
+                else:
+                    deadline = initial_deadline
+            else:
+                deadline = min(
+                    overall_deadline,
+                    loop.time() + retry_budget,
+                )
+            for index, candidate in enumerate(hls_urls):
+                if loop.time() >= deadline:
+                    break
+                candidate_deadline = deadline
+                remaining_candidates = len(hls_urls) - index
+                if remaining_candidates > 1:
+                    remaining = deadline - loop.time()
+                    if remaining > 0:
+                        candidate_deadline = (
+                            loop.time() + remaining / remaining_candidates
+                        )
+                try:
+                    upstream = await _upstream_media_get(
+                        hass,
+                        context.runtime,
+                        candidate,
+                        max_bytes=_PLAYLIST_MAX_BYTES,
+                        accept="application/vnd.apple.mpegurl, application/x-mpegurl, */*",
+                        deadline=candidate_deadline,
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    upstream = None
+                if upstream is not None and int(upstream[0]) == 200:
+                    hls_url = candidate
+                    playlist_body = upstream[2]
+                    break
+            if hls_url is not None and playlist_body is not None:
+                break
+            if phase == 1:
+                break
+            refreshed = None
+            if can_recover:
+                remaining = overall_deadline - loop.time()
+                if remaining <= 0:
+                    break
+                try:
+                    refreshed = await asyncio.wait_for(
+                        recover(context.claims["cam"], viewer, prefer="hls"),
+                        timeout=remaining,
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except TimeoutError:
+                    refreshed = None
+                except Exception:
+                    refreshed = None
+            if refreshed is None:
+                break
+            session = refreshed
+            hls_urls = _select_media_candidates(
+                session, quality, "hls_url", "hls_url_sd"
             )
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            upstream = None
-        if upstream is None:
-            return _plain_error(502)
-        status, _resp_headers, body = upstream
-        if status != 200:
+            if not hls_urls:
+                break
+        if hls_url is None or playlist_body is None:
             return _plain_error(502)
         try:
-            playlist = body.decode("utf-8", errors="replace")
+            playlist = playlist_body.decode("utf-8", errors="replace")
             rewritten = rewrite_hls_playlist(
-                playlist, token=token, base_url=hls_url
+                playlist,
+                token=token,
+                base_url=hls_url,
+                sequence_state=_live_playlist_sequence_state(
+                    context.runtime, context.claims
+                ),
             )
         except PlaylistError:
             return _plain_error(502)
+        if _is_media_playlist(playlist):
+            marker = getattr(live, "mark_media_served", None)
+            if callable(marker):
+                marker(context.claims["cam"])
         return web.Response(
             body=rewritten.encode("utf-8"),
             headers={
@@ -536,10 +1108,8 @@ class MediaHlsSegmentView(_MediaBaseView):
             return error
         context, session = authorized
         quality = context.claims.get("q") if context.claims.get("q") in ("hd", "sd") else "hd"
-        hls_url = session.hls_url_sd if quality == "sd" else session.hls_url
-        if quality == "sd" and not hls_url:
-            return _plain_error(404)
-        if not hls_url:
+        hls_urls = _select_media_candidates(session, quality, "hls_url", "hls_url_sd")
+        if not hls_urls:
             return _plain_error(404)
         try:
             validated_path = _validate_relative_path(path)
@@ -549,35 +1119,154 @@ class MediaHlsSegmentView(_MediaBaseView):
         if hass is None:
             return _plain_error(502)
 
-        try:
-            upstream_url = build_upstream_url(
-                hls_url, validated_path, request.query_string
-            )
-        except PlaylistError:
-            return _plain_error(404)
-
-        headers = await _upstream_auth_headers(context.runtime)
-        if headers is None:
-            return _plain_error(502)
+        extra_headers: dict[str, str] = {}
         if range_header := request.headers.get("Range"):
-            headers["Range"] = range_header
-        try:
-            upstream = await _upstream_request(
-                hass, "GET", upstream_url, headers=headers
+            extra_headers["Range"] = range_header
+        loop = asyncio.get_running_loop()
+        live = context.runtime.live
+        recover = (
+            getattr(live, "async_recover_media", None) if live is not None else None
+        )
+        viewer = context.claims.get("viewer")
+        can_recover = callable(recover) and isinstance(viewer, str) and bool(viewer)
+        media_ready = getattr(live, "media_ready", None)
+        cold_start = True
+        if callable(media_ready):
+            try:
+                cold_start = not bool(media_ready(context.claims["cam"]))
+            except Exception:
+                cold_start = False
+        else:
+            cold_start = False
+        retry_budget = (
+            _UPSTREAM_MEDIA_COLD_START_BUDGET_SECONDS
+            if cold_start
+            else _UPSTREAM_MEDIA_INITIAL_BUDGET_SECONDS
+        )
+        segment_budget = _UPSTREAM_SEGMENT_BUDGET_SECONDS
+        if cold_start:
+            segment_budget = max(
+                segment_budget,
+                retry_budget + _UPSTREAM_MEDIA_RECOVERY_PROBE_SECONDS,
             )
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            upstream = None
-        if upstream is None:
+        overall_deadline = loop.time() + segment_budget
+        initial_deadline = min(overall_deadline, loop.time() + retry_budget)
+        upstream: tuple[int, Any, bytes] | None = None
+        hls_url: str | None = None
+        for phase in range(2):
+            if phase == 0:
+                if can_recover:
+                    deadline = min(
+                        initial_deadline,
+                        loop.time() + _UPSTREAM_MEDIA_RECOVERY_PROBE_SECONDS,
+                    )
+                else:
+                    deadline = initial_deadline
+            else:
+                deadline = min(
+                    overall_deadline,
+                    loop.time() + retry_budget,
+                )
+            for index, candidate in enumerate(hls_urls):
+                if loop.time() >= deadline:
+                    break
+                candidate_deadline = deadline
+                remaining_candidates = len(hls_urls) - index
+                if remaining_candidates > 1:
+                    remaining = deadline - loop.time()
+                    if remaining > 0:
+                        candidate_deadline = (
+                            loop.time() + remaining / remaining_candidates
+                        )
+                try:
+                    upstream_url = build_upstream_url(
+                        candidate, validated_path, request.query_string
+                    )
+                except PlaylistError:
+                    return _plain_error(404)
+                try:
+                    result = await _upstream_media_get(
+                        hass,
+                        context.runtime,
+                        upstream_url,
+                        extra_headers=extra_headers,
+                        deadline=candidate_deadline,
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    result = None
+                if result is not None and 200 <= int(result[0]) < 300:
+                    upstream = result
+                    hls_url = candidate
+                    break
+            if upstream is not None and hls_url is not None:
+                break
+            if phase == 1:
+                break
+            refreshed = None
+            if can_recover:
+                remaining = overall_deadline - loop.time()
+                if remaining <= 0:
+                    break
+                try:
+                    refreshed = await asyncio.wait_for(
+                        recover(context.claims["cam"], viewer, prefer="hls"),
+                        timeout=remaining,
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except TimeoutError:
+                    refreshed = None
+                except Exception:
+                    refreshed = None
+            if refreshed is None:
+                break
+            session = refreshed
+            hls_urls = _select_media_candidates(
+                session, quality, "hls_url", "hls_url_sd"
+            )
+            if not hls_urls:
+                break
+        if upstream is None or hls_url is None:
             return _plain_error(502)
         status, resp_headers, body = upstream
-        if status < 200 or status >= 300:
-            return _plain_error(502)
 
         content_type = str(
             resp_headers.get("Content-Type", "application/octet-stream")
         ).split(";", 1)[0].strip().lower()
+        marker = getattr(live, "mark_media_served", None)
+        if content_type in _PLAYLIST_CONTENT_TYPES or (
+            validated_path.lower().endswith(".m3u8")
+            and body.lstrip().startswith(b"#EXTM3U")
+        ):
+            try:
+                playlist = body.decode("utf-8", errors="replace")
+                if not playlist.lstrip("\ufeff \t\r\n").startswith("#EXTM3U"):
+                    raise PlaylistError("Not an HLS playlist")
+                rewritten = rewrite_hls_playlist(
+                    playlist,
+                    token=token,
+                    base_url=hls_url,
+                    playlist_path=validated_path,
+                    sequence_state=_live_playlist_sequence_state(
+                        context.runtime, context.claims
+                    ),
+                )
+            except PlaylistError:
+                return _plain_error(502)
+            if _is_media_playlist(playlist) and callable(marker):
+                marker(context.claims["cam"])
+            return web.Response(
+                body=rewritten.encode("utf-8"),
+                headers={
+                    "Content-Type": "application/vnd.apple.mpegurl",
+                    "Cache-Control": "private, no-store",
+                },
+            )
+
+        if callable(marker):
+            marker(context.claims["cam"])
         if content_type not in _ALLOWED_SEGMENT_TYPES:
             content_type = "application/octet-stream"
         response_headers = {
@@ -603,16 +1292,19 @@ class MediaWhepView(_MediaBaseView):
             return error
         context, session = authorized
         quality = context.claims.get("q") if context.claims.get("q") in ("hd", "sd") else "hd"
-        whep_url = session.whep_url_sd if quality == "sd" else session.whep_url
-        if quality == "sd" and not whep_url:
-            return _plain_error(404)
-        if not whep_url:
+        whep_urls = _select_media_candidates(session, quality, "whep_url", "whep_url_sd")
+        if not whep_urls:
             return _plain_error(404)
         hass = _request_hass(request)
         if hass is None:
             return _plain_error(502)
         headers = await _upstream_auth_headers(
-            context.runtime, {"Content-Type": "application/sdp"}
+            context.runtime,
+            {
+                "Content-Type": "application/sdp",
+                "Origin": _UPSTREAM_ORIGIN,
+            },
+            accept="application/sdp",
         )
         if headers is None:
             return _plain_error(502)
@@ -622,24 +1314,50 @@ class MediaWhepView(_MediaBaseView):
             return _plain_error(502)
         if len(offer) > _SDP_MAX_BYTES:
             return _plain_error(413)
-        try:
-            upstream = await _upstream_request(
-                hass,
-                "POST",
-                whep_url,
-                headers=headers,
-                data=offer,
-                max_bytes=_SDP_MAX_BYTES,
-            )
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            upstream = None
+        upstream: tuple[int, Any, bytes] | None = None
+        for whep_url in whep_urls:
+            try:
+                result = await _upstream_request(
+                    hass,
+                    "POST",
+                    whep_url,
+                    headers=headers,
+                    data=offer,
+                    max_bytes=_SDP_MAX_BYTES,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                result = None
+            if result is not None and 200 <= int(result[0]) < 300:
+                upstream = result
+                break
+            if result is not None and int(result[0]) == 401:
+                token_header = headers.get("Authorization", "")
+                failed = token_header.split(" ", 1)[-1]
+                refreshed = await _refresh_upstream_token(context.runtime, failed)
+                if refreshed:
+                    headers = dict(headers)
+                    headers["Authorization"] = f"ManythingToken {refreshed}"
+                    try:
+                        result = await _upstream_request(
+                            hass,
+                            "POST",
+                            whep_url,
+                            headers=headers,
+                            data=offer,
+                            max_bytes=_SDP_MAX_BYTES,
+                        )
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        result = None
+                    if result is not None and 200 <= int(result[0]) < 300:
+                        upstream = result
+                        break
         if upstream is None:
             return _plain_error(502)
         status, resp_headers, body = upstream
-        if status < 200 or status >= 300:
-            return _plain_error(502)
         return web.Response(
             body=body,
             status=status,

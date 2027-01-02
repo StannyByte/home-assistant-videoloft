@@ -1,7 +1,7 @@
-"""Regression tests for the modern Home Assistant APIs chosen for Videoloft v2.
+"""Regression tests for the modern Home Assistant APIs used by Videoloft v2.
 
-These tests check the public Home Assistant APIs used by the integration
-against the installed test environment and its supported compatibility floor.
+These tests deliberately do not exercise Videoloft product code. They guard the
+Home Assistant API contract against the installed test environment.
 """
 
 from __future__ import annotations

@@ -69,6 +69,9 @@ class _Session:
     logger: str
     leases: dict[str, _ViewerLease] = field(default_factory=dict)
     waiting_for_stream: bool = False
+    retry_at: float = 0.0
+    failures: int = 0
+    media_served: bool = False
 
 
 class LiveSessionManager:
@@ -127,6 +130,27 @@ class LiveSessionManager:
                         last_seen=now, prefer=prefer
                     )
                     existing.info.viewers = len(existing.leases)
+                    if (
+                        existing.info.state != "active"
+                        and now >= existing.retry_at
+                    ):
+                        # A transient start/refresh failure must not wedge the
+                        # shared session for every viewer until the idle lease
+                        # expires. Retry upstream on a fresh explicit request.
+                        await self._async_start_upstream(existing)
+                        if self._sessions.get(uidd) is not existing:
+                            return replace(existing.info)
+                        lease = existing.leases.get(viewer_id)
+                        if lease is None:
+                            # The viewer stopped while the retry was in flight;
+                            # never revive a stopped lease.
+                            if not existing.leases:
+                                self._schedule_release(uidd, existing)
+                                return replace(existing.info)
+                        else:
+                            lease.last_seen = self._clock()
+                            lease.prefer = prefer
+                        existing.info.viewers = len(existing.leases)
                     self._update_protocol(existing)
                     self._ensure_watch_task(uidd, existing)
                     return replace(existing.info)
@@ -169,6 +193,60 @@ class LiveSessionManager:
             self._ensure_watch_task(uidd, session)
             return replace(session.info)
 
+    async def async_recover_media(
+        self, uidd: str, viewer_id: str, *, prefer: str = "hls"
+    ) -> LiveSessionInfo | None:
+        """Refresh upstream media URLs after a live proxy fetch fails.
+
+        The viewer lease is preserved so Home Assistant's stream worker can
+        recover inside the same playlist request instead of staying on a stale
+        upstream URL until the lease expires.
+        """
+        if not isinstance(uidd, str) or not uidd:
+            return None
+        if not isinstance(viewer_id, str) or not viewer_id:
+            return None
+        lock = self._start_locks.setdefault(uidd, asyncio.Lock())
+        async with lock:
+            session = self._sessions.get(uidd)
+            if session is None:
+                return None
+            now = self._clock()
+            self._prune_session(session, now)
+            lease = session.leases.get(viewer_id)
+            if lease is None:
+                if not session.leases:
+                    self._schedule_release(uidd, session)
+                return None
+            lease.last_seen = now
+            session.info.viewers = len(session.leases)
+            # Refresh URLs without sending another live command. Recovery runs
+            # while an active session is already being kept alive; re-issuing
+            # start during media recovery can reset a camera that is still
+            # publishing while its HLS endpoint returns upstream 5xx.
+            await self._async_refresh_status(session, preserve_existing=True)
+            if self._sessions.get(uidd) is not session:
+                return None
+            lease = session.leases.get(viewer_id)
+            if lease is None:
+                if not session.leases:
+                    self._schedule_release(uidd, session)
+                return None
+            lease.last_seen = self._clock()
+            lease.prefer = "hls" if prefer == "hls" else "webrtc"
+            session.info.viewers = len(session.leases)
+            self._update_protocol(session)
+            if session.info.state != "active":
+                return None
+            if not (
+                session.info.hls_url
+                or session.info.whep_url
+                or session.info.hls_url_sd
+                or session.info.whep_url_sd
+            ):
+                return None
+            return replace(session.info)
+
     async def async_heartbeat(self, uidd: str, viewer_id: str) -> bool:
         """Refresh a viewer lease; False when the viewer is unknown/expired."""
         return await self._async_touch(uidd, viewer_id)
@@ -176,6 +254,17 @@ class LiveSessionManager:
     async def async_touch(self, uidd: str, viewer_id: str) -> bool:
         """Refresh a viewer lease; False when the viewer is unknown/expired."""
         return await self._async_touch(uidd, viewer_id)
+
+    def media_ready(self, uidd: str) -> bool:
+        """Return whether HLS media has successfully served in this session."""
+        session = self._sessions.get(uidd)
+        return bool(session is not None and session.media_served)
+
+    def mark_media_served(self, uidd: str) -> None:
+        """Remember that this upstream live session produced playable media."""
+        session = self._sessions.get(uidd)
+        if session is not None:
+            session.media_served = True
 
     async def async_stop(self, uidd: str, viewer_id: str) -> None:
         """Release one viewer lease; the last stop schedules bounded release."""
@@ -211,6 +300,7 @@ class LiveSessionManager:
         self._watch_tasks.clear()
         self._release_tasks.clear()
         self._sessions.clear()
+        self._start_locks.clear()
         current = asyncio.current_task()
         for task in tasks:
             if task is not current and not task.done():
@@ -284,6 +374,9 @@ class LiveSessionManager:
 
     async def _async_start_upstream(self, session: _Session) -> None:
         info = session.info
+        info.state = "starting"
+        session.retry_at = 0.0
+        session.waiting_for_stream = False
         try:
             await asyncio.wait_for(
                 self._api.send_live_command(info.uidd, session.logger),
@@ -294,26 +387,55 @@ class LiveSessionManager:
         except asyncio.TimeoutError:
             info.state = "error"
             info.last_error = "Live start timed out"
+            self._note_start_failure(session)
             return
         except Exception:
             info.state = "error"
             info.last_error = "Live start failed"
+            self._note_start_failure(session)
             return
         # A livecommand is asynchronous: a healthy camera may not have stream
         # metadata immediately. Poll briefly, without sending another command,
         # while this viewer still owns a lease. Explicit offline and failures
         # return immediately; frontend retries with bounded backoff.
-        await self._async_refresh_status(session)
-        for delay in (0.5, 1.0, 1.5):
+        healthy = await self._async_refresh_status(session)
+        if not healthy:
+            self._note_start_failure(session)
+            return
+        for delay in (0.15, 0.25, 0.4, 0.6, 0.8, 1.0, 1.2):
             if not session.waiting_for_stream or not session.leases:
                 break
             await asyncio.sleep(delay)
             if self._sessions.get(info.uidd) is not session or not session.leases:
                 break
-            await self._async_refresh_status(session)
+            if not await self._async_refresh_status(session):
+                self._note_start_failure(session)
+                return
+        if info.state != "active":
+            self._note_start_failure(session)
 
-    async def _async_refresh_status(self, session: _Session) -> bool:
+    def _note_start_failure(self, session: _Session) -> None:
+        session.failures = min(session.failures + 1, 6)
+        # Error states can retry on the next request immediately; unavailable
+        # (camera offline or metadata still absent) backs off briefly so a
+        # client polling the media URL cannot hammer the logger.
+        if session.info.state == "error":
+            session.retry_at = 0.0
+        else:
+            backoff = min(2.0, 0.25 * (2 ** (session.failures - 1)))
+            session.retry_at = self._clock() + backoff
+
+    async def _async_refresh_status(
+        self, session: _Session, *, preserve_existing: bool = False
+    ) -> bool:
         info = session.info
+        previous = replace(info)
+        had_urls = bool(
+            previous.hls_url
+            or previous.whep_url
+            or previous.hls_url_sd
+            or previous.whep_url_sd
+        )
         session.waiting_for_stream = False
         try:
             payload = await asyncio.wait_for(
@@ -323,10 +445,24 @@ class LiveSessionManager:
         except asyncio.CancelledError:
             raise
         except asyncio.TimeoutError:
+            if preserve_existing and had_urls:
+                info.state = previous.state
+                info.last_error = "Live status timed out"
+                session.retry_at = self._clock() + min(
+                    1.0, self._keepalive_interval
+                )
+                return False
             info.state = "error"
             info.last_error = "Live status timed out"
             return False
         except Exception:
+            if preserve_existing and had_urls:
+                info.state = previous.state
+                info.last_error = "Live status failed"
+                session.retry_at = self._clock() + min(
+                    1.0, self._keepalive_interval
+                )
+                return False
             info.state = "error"
             info.last_error = "Live status failed"
             return False
@@ -336,6 +472,13 @@ class LiveSessionManager:
         except asyncio.CancelledError:
             raise
         except Exception:
+            if preserve_existing and had_urls:
+                info.state = previous.state
+                info.last_error = "Live status failed"
+                session.retry_at = self._clock() + min(
+                    1.0, self._keepalive_interval
+                )
+                return False
             info.state = "error"
             info.last_error = "Live status failed"
             return False
@@ -374,65 +517,103 @@ class LiveSessionManager:
         stream_name = status.get("liveStreamName")
         sd_wowza = status.get("sdWowza")
         sd_stream = status.get("sdLiveStreamName")
-        has_stream_meta = bool(
-            (isinstance(wowza, str) and wowza and isinstance(stream_name, str) and stream_name)
-            or (
-                isinstance(sd_wowza, str)
-                and sd_wowza
-                and isinstance(sd_stream, str)
-                and sd_stream
-            )
-        )
-        is_live = not offline and (
-            _truthy(status.get("live"))
-            or _truthy(status.get("sdLive"))
-            or has_stream_meta
-            or status_text in {"live", "streaming"}
-        )
-        # Legacy payloads without any marker field remain playable when not
-        # explicitly offline.
-        if (
-            "status" not in status
-            and "live" not in status
-            and "sdLive" not in status
-            and not has_stream_meta
-        ):
-            is_live = True
-        if is_live:
+        live_present = "live" in status
+        sd_present = "sdLive" in status
+        live_flag = _truthy(status.get("live"))
+        sd_flag = _truthy(status.get("sdLive"))
+
+        raw_hls = None
+        raw_whep = None
+        raw_sd_hls = None
+        raw_sd_whep = None
+        if not offline:
             try:
-                built_hls = build_hls_url(wowza, stream_name)
+                candidate = build_hls_url(wowza, stream_name)
             except Exception:
-                built_hls = None
+                candidate = None
+            if isinstance(candidate, str) and candidate:
+                raw_hls = candidate
             try:
-                built_whep = build_whep_url(wowza, stream_name)
+                candidate = build_whep_url(wowza, stream_name)
             except Exception:
-                built_whep = None
-            if isinstance(built_hls, str) and built_hls:
-                hls_url = built_hls
-            if isinstance(built_whep, str) and built_whep:
-                whep_url = built_whep
+                candidate = None
+            if isinstance(candidate, str) and candidate:
+                raw_whep = candidate
             if sd_wowza and sd_stream:
                 try:
-                    built_sd_hls = build_hls_url(sd_wowza, sd_stream)
+                    candidate = build_hls_url(sd_wowza, sd_stream)
                 except Exception:
-                    built_sd_hls = None
+                    candidate = None
+                if isinstance(candidate, str) and candidate:
+                    raw_sd_hls = candidate
                 try:
-                    built_sd_whep = build_whep_url(sd_wowza, sd_stream)
+                    candidate = build_whep_url(sd_wowza, sd_stream)
                 except Exception:
-                    built_sd_whep = None
-                if isinstance(built_sd_hls, str) and built_sd_hls:
-                    hls_url_sd = built_sd_hls
-                if isinstance(built_sd_whep, str) and built_sd_whep:
-                    whep_url_sd = built_sd_whep
+                    candidate = None
+                if isinstance(candidate, str) and candidate:
+                    raw_sd_whep = candidate
 
-        info.hls_url = hls_url
-        info.whep_url = whep_url
-        info.hls_url_sd = hls_url_sd
-        info.whep_url_sd = whep_url_sd
-        if hls_url or whep_url or hls_url_sd or whep_url_sd:
+        has_main = bool(raw_hls or raw_whep)
+        has_sd = bool(raw_sd_hls or raw_sd_whep)
+        if offline:
+            include_main = False
+            include_sd = False
+        else:
+            include_main = has_main
+            include_sd = has_sd
+            if live_present:
+                include_main = include_main and (
+                    live_flag or status_text in {"live", "streaming"}
+                )
+            elif sd_present and sd_flag:
+                # Explicit SD-only snapshot: stale main metadata must not be
+                # preferred over the live SD substream.
+                include_main = False
+            if sd_present:
+                include_sd = include_sd and sd_flag
+            if (
+                not live_present
+                and not sd_present
+                and not has_main
+                and not has_sd
+                and status_text in {"live", "streaming"}
+            ):
+                # A status-only live response without metadata can still
+                # enter the polling path until URLs arrive.
+                pass
+        if include_main:
+            hls_url = raw_hls
+            whep_url = raw_whep
+        if include_sd:
+            hls_url_sd = raw_sd_hls
+            whep_url_sd = raw_sd_whep
+
+        has_new_urls = bool(hls_url or whep_url or hls_url_sd or whep_url_sd)
+        if has_new_urls:
+            info.hls_url = hls_url
+            info.whep_url = whep_url
+            info.hls_url_sd = hls_url_sd
+            info.whep_url_sd = whep_url_sd
             info.state = "active"
             info.last_error = None
+            session.failures = 0
+            session.retry_at = 0.0
+        elif not offline and preserve_existing and had_urls:
+            # A periodic status poll that temporarily omits stream metadata
+            # must not tear down URLs that are already serving viewers.
+            info.hls_url = previous.hls_url
+            info.whep_url = previous.whep_url
+            info.hls_url_sd = previous.hls_url_sd
+            info.whep_url_sd = previous.whep_url_sd
+            info.state = previous.state if previous.state == "active" else "active"
+            info.last_error = previous.last_error
+            session.waiting_for_stream = True
+            session.retry_at = self._clock() + min(1.0, self._keepalive_interval)
         else:
+            info.hls_url = hls_url
+            info.whep_url = whep_url
+            info.hls_url_sd = hls_url_sd
+            info.whep_url_sd = whep_url_sd
             info.state = "unavailable"
             info.last_error = None
             session.waiting_for_stream = not offline
@@ -443,6 +624,7 @@ class LiveSessionManager:
         if self._sessions.get(uidd) is not session:
             return
         info = session.info
+        command_error: str | None = None
         try:
             await asyncio.wait_for(
                 self._api.send_live_command(uidd, session.logger),
@@ -451,24 +633,40 @@ class LiveSessionManager:
         except asyncio.CancelledError:
             raise
         except asyncio.TimeoutError:
-            if self._sessions.get(uidd) is session:
-                info.state = "error"
-                info.last_error = "Live keepalive timed out"
-            return
+            command_error = "Live keepalive timed out"
         except Exception:
-            if self._sessions.get(uidd) is session:
-                info.state = "error"
-                info.last_error = "Live keepalive failed"
+            command_error = "Live keepalive failed"
+        if self._sessions.get(uidd) is not session:
             return
-        if self._sessions.get(uidd) is session:
-            await self._async_refresh_status(session)
+        if command_error is not None:
+            info.last_error = command_error
+            if not (info.hls_url or info.whep_url or info.hls_url_sd or info.whep_url_sd):
+                info.state = "error"
+                session.retry_at = 0.0
+                return
+            # An active stream can survive a transient keepalive failure;
+            # preserve its URLs and refresh again shortly.
+            session.retry_at = self._clock() + min(1.0, self._keepalive_interval)
+        healthy = await self._async_refresh_status(session, preserve_existing=True)
+        if command_error is not None and info.state == "active":
+            info.last_error = command_error
+            session.retry_at = self._clock() + min(1.0, self._keepalive_interval)
+        elif not healthy:
+            if command_error is not None and (info.hls_url or info.whep_url or info.hls_url_sd or info.whep_url_sd):
+                info.last_error = command_error
+                info.state = "active"
+                session.retry_at = self._clock() + min(1.0, self._keepalive_interval)
+            else:
+                session.retry_at = self._clock() + min(1.0, self._keepalive_interval)
+        elif info.state != "active":
+            self._note_start_failure(session)
 
     def _ensure_watch_task(self, uidd: str, session: _Session) -> None:
         task = self._watch_tasks.get(uidd)
         if task is not None and not task.done():
             return
         self._watch_tasks[uidd] = asyncio.create_task(
-            self._watch_loop(uidd, session)
+            self._watch_loop(uidd, session), name=f"videoloft-live-watch:{uidd}"
         )
 
     async def _watch_loop(self, uidd: str, session: _Session) -> None:
@@ -486,7 +684,13 @@ class LiveSessionManager:
                     self._schedule_release(uidd, session)
                     return
 
-                if now >= next_keepalive:
+                retry_active = (
+                    session.info.state == "active" and session.retry_at > 0.0
+                )
+                due = now >= next_keepalive or (
+                    retry_active and now >= session.retry_at
+                )
+                if due:
                     await self._async_keepalive(uidd, session)
                     if self._sessions.get(uidd) is not session:
                         return
@@ -498,11 +702,14 @@ class LiveSessionManager:
                     next_keepalive = now + self._keepalive_interval
                     continue
 
-                next_expiry = min(
+                deadlines = [next_keepalive]
+                if retry_active:
+                    deadlines.append(session.retry_at)
+                deadlines.extend(
                     lease.last_seen + self._idle_timeout
                     for lease in session.leases.values()
                 )
-                delay = min(next_keepalive, next_expiry) - now
+                delay = min(deadlines) - now
                 await asyncio.sleep(max(0.0, delay))
         except asyncio.CancelledError:
             raise
@@ -517,7 +724,8 @@ class LiveSessionManager:
         if existing is not None and not existing.done():
             return
         self._release_tasks[uidd] = asyncio.create_task(
-            self._release_after_timeout(uidd, session)
+            self._release_after_timeout(uidd, session),
+            name=f"videoloft-live-release:{uidd}",
         )
 
     async def _release_after_timeout(self, uidd: str, session: _Session) -> None:

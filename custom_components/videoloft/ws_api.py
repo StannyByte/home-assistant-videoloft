@@ -712,6 +712,21 @@ async def ws_media_token(
             return
 
     requested_quality = msg.get("quality") if msg.get("quality") in ("hd", "sd") else "hd"
+    if kind in _LIVE_KINDS and requested_quality == "hd":
+        getter = getattr(live, "get_session", None) if live is not None else None
+        session = None
+        if callable(getter):
+            try:
+                session = getter(uidd)
+            except Exception:
+                session = None
+        if session is not None:
+            hd_attr = "hls_url" if kind == "live_hls" else "whep_url"
+            sd_attr = f"{hd_attr}_sd"
+            hd_available = bool(getattr(session, hd_attr, None))
+            sd_available = bool(getattr(session, sd_attr, None))
+            if not hd_available and sd_available:
+                requested_quality = "sd"
     quality_arg = "sd" if kind in _LIVE_KINDS and requested_quality == "sd" else None
     token, expires_at = _issue_media_token(
         runtime,
@@ -774,11 +789,29 @@ async def ws_live_start(
     session = await _await_if_needed(
         live.async_start(uidd, viewer_id, prefer=prefer)
     )
+    main_available = bool(
+        getattr(session, "whep_url", None)
+        or getattr(session, "hls_url", None)
+    )
     sd_available = bool(
         getattr(session, "whep_url_sd", None)
         or getattr(session, "hls_url_sd", None)
     )
-    quality = "sd" if requested_quality == "sd" and sd_available else "hd"
+    qualities: list[str] = []
+    if main_available:
+        qualities.append("hd")
+    if sd_available:
+        qualities.append("sd")
+    if requested_quality == "sd" and sd_available:
+        quality = "sd"
+    elif requested_quality == "hd" and main_available:
+        quality = "hd"
+    elif sd_available:
+        quality = "sd"
+    elif main_available:
+        quality = "hd"
+    else:
+        quality = requested_quality
     quality_arg = "sd" if quality == "sd" else None
     webrtc_upstream = (
         getattr(session, "whep_url_sd", None)
@@ -831,7 +864,7 @@ async def ws_live_start(
             "webrtc_url": webrtc_url,
             "hls_url": hls_url,
             "quality": quality,
-            "qualities": ["hd", "sd"] if sd_available else ["hd"],
+            "qualities": qualities,
             "expires_at": min(expiries) if expiries else None,
             "lease_expires_in": LIVE_IDLE_TIMEOUT,
             "error": getattr(session, "last_error", None),

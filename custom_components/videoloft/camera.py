@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import suppress
 import time
 from typing import Any, Callable
 
@@ -18,7 +19,7 @@ from .device_info import (
     get_camera_capabilities,
     get_technical_specs,
 )
-from .media import KIND_LIVE_HLS, media_path
+from .media import KIND_LIVE_HLS, MEDIA_PREFIX, media_path
 from .runtime import (
     VideoloftRuntime,
     camera_uidd,
@@ -34,6 +35,32 @@ def _monotonic() -> float:
     return time.monotonic()
 
 
+def _media_base_url(hass: HomeAssistant) -> str | None:
+    """Return a server-reachable HA base URL for the native stream worker.
+
+    The native camera card asks HA's stream component to read this URL from
+    the HA host itself, so an internal/local URL is preferred over an external
+    URL that may not hairpin. Fall back to any URL HA can build.
+    """
+    options_sets = (
+        {"allow_external": False, "allow_cloud": False},
+        {"allow_cloud": False},
+        {},
+    )
+    for options in options_sets:
+        try:
+            return get_url(hass, **options)
+        except TypeError:
+            # Tests and older shims may expose get_url(hass) only.
+            try:
+                return get_url(hass)
+            except Exception:
+                return None
+        except Exception:
+            continue
+    return None
+
+
 async def async_setup_entry(
     hass: HomeAssistant,
     entry: ConfigEntry,
@@ -43,6 +70,16 @@ async def async_setup_entry(
     runtime = get_runtime(hass, entry.entry_id)
     if runtime is None:
         return
+    # Register the camera WebRTC provider before entities are added so the
+    # camera resolves its provider (and advertises WebRTC) on first state write.
+    try:
+        from . import webrtc as webrtc_module
+
+        await webrtc_module.async_register_webrtc(hass)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        pass
     entities: list[VideoloftCamera] = []
     for camera_data in get_cameras(runtime):
         if not isinstance(camera_data, dict):
@@ -58,6 +95,7 @@ class VideoloftCamera(Camera):
     """Representation of one Videoloft camera."""
 
     THUMBNAIL_TTL = 30.0
+    STREAM_SOURCE_REFRESH_MARGIN = 60.0
 
     _attr_supported_features = CameraEntityFeature.STREAM
     _attr_should_poll = False
@@ -78,6 +116,9 @@ class VideoloftCamera(Camera):
         self._thumbnail_cache_time: float = 0.0
         self._thumbnail_cache_data: bytes | None = None
         self._coordinator_unsub: Callable[[], None] | None = None
+        self._stream_source_url: str | None = None
+        self._stream_source_expires_at: float | None = None
+        self._stream_refresh_task: asyncio.Task[None] | None = None
 
     @property
     def native_viewer_id(self) -> str:
@@ -185,15 +226,29 @@ class VideoloftCamera(Camera):
         The signed media proxy starts the on-demand session on the first real
         HLS request and releases it again after the bounded idle timeout.
         Keeping this method side-effect free lets Home Assistant inspect WebRTC
-        provider support without waking cameras.
+        provider support without waking cameras. Reuse the current URL while
+        it is comfortably valid so provider capability checks do not replace
+        the active native stream source.
         """
         runtime = self._runtime
         live = runtime.live
         media = runtime.media
         if live is None or media is None:
             return None
+        base_url = _media_base_url(self.hass)
+        if not isinstance(base_url, str) or not base_url:
+            return None
+        now = time.time()
+        expires_at = self._stream_source_expires_at
+        if (
+            isinstance(self._stream_source_url, str)
+            and self._stream_source_url.startswith(f"{base_url}{MEDIA_PREFIX}/")
+            and isinstance(expires_at, (int, float))
+            and expires_at - now > self.STREAM_SOURCE_REFRESH_MARGIN
+        ):
+            return self._stream_source_url
         try:
-            token, _expires_at = media.issue(
+            token, expires_at = media.issue(
                 user_id=_NATIVE_USER_ID,
                 entry_id=runtime.entry_id,
                 kind=KIND_LIVE_HLS,
@@ -201,19 +256,161 @@ class VideoloftCamera(Camera):
                 viewer_id=self.native_viewer_id,
                 ttl=LIVE_MEDIA_TOKEN_TTL_SECONDS,
             )
-            base_url = get_url(self.hass)
         except Exception:
             return None
-        return f"{base_url}{media_path(token, KIND_LIVE_HLS)}"
+        url = f"{base_url}{media_path(token, KIND_LIVE_HLS)}"
+        self._stream_source_url = url
+        self._stream_source_expires_at = float(expires_at)
+        return url
+
+    async def async_create_stream(self):
+        """Create or reuse the HA stream, refreshing an expiring signed URL."""
+        stream = await super().async_create_stream()
+        if stream is None:
+            return None
+        await self._async_refresh_stream_source(stream)
+        self._ensure_stream_source_refresh(stream)
+        return stream
+
+    async def _async_refresh_stream_source(self, stream: Any) -> bool:
+        """Update the stream source when its signed URL is expiring/expired."""
+        now = time.time()
+        expires_at = self._stream_source_expires_at
+        current = getattr(stream, "source", None)
+        if (
+            self._stream_source_url
+            and current == self._stream_source_url
+            and isinstance(expires_at, (int, float))
+            and expires_at - now > self.STREAM_SOURCE_REFRESH_MARGIN
+        ):
+            return False
+        new_source = await self.stream_source()
+        if not new_source:
+            return False
+        if new_source == current:
+            return False
+        updater = getattr(stream, "update_source", None)
+        if callable(updater):
+            updater(new_source)
+        else:
+            try:
+                stream.source = new_source
+            except Exception:
+                return False
+        return True
+
+    def _stream_has_consumers(self, stream: Any) -> bool:
+        outputs = getattr(stream, "outputs", None)
+        if callable(outputs):
+            try:
+                if outputs():
+                    return True
+            except Exception:
+                pass
+        thread = getattr(stream, "_thread", None)
+        if thread is not None:
+            try:
+                if thread.is_alive():
+                    return True
+            except Exception:
+                pass
+        return False
+
+    def _ensure_stream_source_refresh(self, stream: Any) -> None:
+        if getattr(self, "hass", None) is None:
+            return
+        task = self._stream_refresh_task
+        if task is not None and not task.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        coro = self._stream_source_refresh_loop(stream)
+        creator = getattr(self.hass, "async_create_background_task", None)
+        if callable(creator):
+            task = creator(coro, f"videoloft stream source refresh {self.uidd}")
+        else:
+            task = loop.create_task(coro)
+        self._stream_refresh_task = task
+
+        def _clear(done: asyncio.Task[None]) -> None:
+            if self._stream_refresh_task is done:
+                self._stream_refresh_task = None
+
+        task.add_done_callback(_clear)
+
+    async def _stream_source_refresh_loop(self, stream: Any) -> None:
+        """Refresh the signed HLS source before expiry while it is in use."""
+        try:
+            while True:
+                expires_at = self._stream_source_expires_at
+                if not isinstance(expires_at, (int, float)):
+                    return
+                delay = max(
+                    1.0,
+                    expires_at - time.time() - self.STREAM_SOURCE_REFRESH_MARGIN,
+                )
+                await asyncio.sleep(delay)
+                if self.stream is not stream:
+                    return
+                if not self._stream_has_consumers(stream):
+                    return
+                refreshed = await self._async_refresh_stream_source(stream)
+                if refreshed:
+                    continue
+                expires_at = self._stream_source_expires_at
+                if (
+                    not isinstance(expires_at, (int, float))
+                    or expires_at - time.time()
+                    <= self.STREAM_SOURCE_REFRESH_MARGIN
+                ):
+                    await asyncio.sleep(15.0)
+                    if self.stream is not stream:
+                        return
+                    if not self._stream_has_consumers(stream):
+                        return
+        except asyncio.CancelledError:
+            raise
 
     async def async_will_remove_from_hass(self) -> None:
-        """Stop only the native viewer lease when the entity is removed."""
+        """Stop native streams, leases and refresh work when removed."""
+        task = self._stream_refresh_task
+        self._stream_refresh_task = None
+        if task is not None:
+            task.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await task
+        stream = getattr(self, "stream", None)
+        if stream is not None:
+            stopper = getattr(stream, "stop", None)
+            if callable(stopper):
+                try:
+                    await stopper()
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    pass
         if self._coordinator_unsub is not None:
             try:
                 self._coordinator_unsub()
             except Exception:
                 pass
             self._coordinator_unsub = None
+        try:
+            from . import webrtc as webrtc_module
+
+            record = self.hass.data.get(webrtc_module.DATA_PROVIDER)
+            provider = (
+                record.get("provider") if isinstance(record, dict) else None
+            )
+            closer = getattr(provider, "async_close_camera", None)
+            if callable(closer):
+                await closer(self.uidd)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            pass
         live = getattr(self._runtime, "live", None)
         if live is not None:
             try:

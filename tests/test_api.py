@@ -1665,15 +1665,15 @@ def test_build_event_clip_url_contract_and_validation():
 
     url = build_event_clip_url(
         "useast1-logger-1.manything.com",
-        "1.2",
-        "1.2_synthetic-nr",
-        1700000002000,
-        1700000017000,
+        "1306457.80",
+        "1306457.80_9354-nr",
+        1798494872000,
+        1798494887000,
         "tok",
     )
     assert url == (
-        "https://useast1-video.manything.com/video/mp4/1/2/"
-        "1700000001/1700000017/1.2_synthetic-nr"
+        "https://useast1-video.manything.com/video/mp4/1306457/80/"
+        "1798494871/1798494887/1306457.80_9354-nr"
         "?frag=true"
     )
     assert build_event_clip_url(None, "1.2", "s", 1000, 2000, "t") is None

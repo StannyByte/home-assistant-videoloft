@@ -1086,7 +1086,7 @@ videoloft-panel {
 }
 
 /* The phone wall always stacks cameras; desktop-only layout choices
-   do not change the mobile layout. */
+   do not change the mobile result. Match the reference view menu. */
 @media (max-width: 699px) {
   .vl-view-menu .vl-view-layout-section { display: none; }
   .vl-view-menu {
